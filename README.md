@@ -31,9 +31,26 @@ A local, privacy-first **Omarchy shell plugin** that watches your posture and tu
    ```
 2. Add and enable the plugin:
    ```bash
-   omarchy plugin add <git-url> --enable
+   omarchy plugin add https://github.com/fatjoni/better.posture.git --enable
    ```
 3. Click the **Posture** icon in your bar and run the 3-second **Calibrate** flow (and optionally calibrate a **Standing** baseline too).
+
+## Removal
+
+1. Remove the plugin from Omarchy:
+   ```bash
+   omarchy plugin remove better.posture
+   ```
+2. *(Optional)* Remove locally stored calibration baselines and 7-day posture statistics:
+   ```bash
+   rm -rf ~/.local/state/better.posture
+   ```
+
+## Privacy & Security
+
+- **100% offline:** The MoveNet SinglePose Lightning v4 ONNX model is bundled in `models/` (verified by SHA-256). No runtime network requests are ever made.
+- **No images saved:** Webcam frames are processed in memory and immediately discarded; even the temporary calibration preview is streamed in memory only.
+- **Local state only:** Calibration baselines and 7-day aggregated posture stats are stored locally in `~/.local/state/better.posture/`.
 
 ## CLI / Hyprland Keybindings
 
@@ -43,6 +60,8 @@ omarchy-shell better.posture snooze 15           # Snooze for 15 minutes (or "to
 omarchy-shell better.posture mode standing       # Switch to standing baseline ("seated" | "standing")
 omarchy-shell better.posture calibrate seated    # Open calibration overlay for seated baseline
 omarchy-shell better.posture markBreak           # Manually mark sitting break taken
+omarchy-shell better.posture testGlow amber      # Preview the screen-edge glow ("amber" | "red" | "break_cyan")
+omarchy-shell better.posture testEye             # Preview the 20-20-20 eye break pill & chime
 omarchy-shell better.posture status              # JSON status & today's stats
 omarchy-shell better.posture.panel toggle        # Toggle the bar popup panel
 ```

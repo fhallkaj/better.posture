@@ -3,7 +3,8 @@
   "id": "better.posture",
   "name": "Posture",
   "version": "1.0.0",
-  "author": "better",
+  "author": "fatjoni",
+  "homepage": "https://github.com/fatjoni/better.posture",
   "license": "MIT",
   "description": "Local webcam posture & turtle-neck coach with soft screen-edge cues and ergonomic break routines.",
   "kinds": [
