@@ -4,7 +4,7 @@ A local, privacy-first **Omarchy shell plugin** that watches your posture and tu
 
 ## Features
 
-- **100% Local & Offline:** Bundled MoveNet SinglePose Thunder quantized ONNX model (~6.7 MB). Zero cloud calls, zero telemetry, and zero webcam frames ever written to disk.
+- **100% Local & Offline:** Bundled MoveNet SinglePose Lightning v4 FP32 ONNX model (~9 MB, ~8 ms/frame on CPU). Zero cloud calls, zero telemetry, and zero webcam frames ever written to disk.
 - **5 Calibrated Posture Signals:**
   - **Turtle neck (forward head posture)** — ear/eye-to-shoulder scale ratio + vertical neck compression (works even with headphones covering ears).
   - **Slouching** — vertical head & shoulder sink below your calibrated upright baseline.

@@ -6,6 +6,7 @@ import Quickshell.Wayland
 import qs.Commons
 import qs.Commons as Commons
 import "PostureModel.js" as Model
+import "PostureBus.js" as Bus
 
 // Long-lived background service for better.posture.
 // Owns the local Python ONNX worker, posture escalation state machine,
@@ -35,7 +36,7 @@ Item {
     return url.replace(/\/$/, "")
   }
   readonly property string workerScript: pluginDir + "/worker/posture_worker.py"
-  readonly property string modelPath: pluginDir + "/models/movenet_singlepose_thunder_quantized.onnx"
+  readonly property string modelPath: pluginDir + "/models/movenet_singlepose_lightning.onnx"
 
   // Settings (synced from Panel.qml's shell.json entry + runtime edits)
   property var settings: Model.defaultSettings()
@@ -737,6 +738,7 @@ Item {
           standing: root.hasStandingBaseline
         },
         suppressed: root.overlaySuppressed,
+        panelConnected: Bus.listenerCount() > 0,
         context: {
           workerStatus: root.workerStatus,
           workerDetail: root.workerDetail,
@@ -752,10 +754,12 @@ Item {
   }
 
   Component.onCompleted: {
+    Bus.register(root)
     stateLoader.running = true
   }
 
   Component.onDestruction: {
+    if (Bus.service() === root) Bus.register(null)
     saveStats()
     if (workerProcess.running) {
       sendWorkerCommand({ cmd: "quit" })

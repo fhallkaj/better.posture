@@ -5,6 +5,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "PostureModel.js" as Model
+import "PostureBus.js" as Bus
 
 // Bar widget + KeyboardPanel dashboard for better.posture.
 Panel {
@@ -18,7 +19,18 @@ Panel {
     directory: Qt.resolvedUrl("i18n")
   }
 
-  readonly property var svc: bar && bar.shell ? bar.shell.serviceFor("better.posture") : null
+  property var svc: Bus.service()
+  property var _busHandler: null
+
+  Component.onCompleted: {
+    _busHandler = function(s) { root.svc = s }
+    Bus.subscribe(_busHandler)
+    if (svc) svc.syncSettings(settings)
+  }
+
+  Component.onDestruction: {
+    if (_busHandler) Bus.unsubscribe(_busHandler)
+  }
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
@@ -783,6 +795,7 @@ Panel {
                   ]
 
                   delegate: Rectangle {
+                    id: kpiTile
                     required property var modelData
                     width: (contentColumn.width - Style.space(18)) / 4
                     height: Style.space(44)
@@ -790,20 +803,26 @@ Panel {
                     color: root.surfaceFill
 
                     Column {
-                      anchors.centerIn: parent
+                      anchors.verticalCenter: parent.verticalCenter
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.margins: Style.space(4)
                       spacing: Style.space(1)
 
                       PlainText {
-                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
                         text: modelData.val
                         color: root.foreground
                         font.family: root.fontFamily
                         font.bold: true
                         font.pixelSize: Style.font.body
+                        elide: Text.ElideRight
                       }
 
                       PlainText {
-                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
                         text: modelData.label
                         color: root.dim
                         font.family: root.fontFamily

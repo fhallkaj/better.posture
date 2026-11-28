@@ -31,7 +31,7 @@ import camera
 import metrics
 
 DEFAULT_MODEL_PATH = os.path.normpath(
-    os.path.join(SCRIPT_DIR, "..", "models", "movenet_singlepose_thunder_quantized.onnx")
+    os.path.join(SCRIPT_DIR, "..", "models", "movenet_singlepose_lightning.onnx")
 )
 
 

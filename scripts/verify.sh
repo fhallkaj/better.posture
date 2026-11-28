@@ -8,8 +8,8 @@ echo "==> 1. Validating Omarchy plugin manifest & structure"
 omarchy plugin validate "$REPO_DIR"
 
 echo "==> 2. Checking bundled ONNX model checksum"
-EXPECTED_SHA="f89aa8be6613060616d1e97cd54360503d6949a0d4022535f31173099d803753"
-ACTUAL_SHA="$(sha256sum "$REPO_DIR/models/movenet_singlepose_thunder_quantized.onnx" | awk '{print $1}')"
+EXPECTED_SHA="1ad4f8d6c2f776a9967db3993c9ca740bc350104f9d37c151dc183fc29a464ad"
+ACTUAL_SHA="$(sha256sum "$REPO_DIR/models/movenet_singlepose_lightning.onnx" | awk '{print $1}')"
 if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
   echo "Checksum mismatch! expected=$EXPECTED_SHA actual=$ACTUAL_SHA" >&2
   exit 1

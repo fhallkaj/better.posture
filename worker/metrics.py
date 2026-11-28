@@ -74,7 +74,8 @@ def _horizontal_angle_deg(p1: Tuple[float, float], p2: Tuple[float, float]) -> f
 
 def extract_features(
     keypoints: Sequence[Sequence[float]],
-    min_conf: float = 0.28,
+    min_conf: float = 0.26,
+    shoulder_min_conf: float = 0.20,
 ) -> Optional[Dict[str, Any]]:
     """Extract scale-invariant upper-body posture features from 17 keypoints.
 
@@ -92,9 +93,13 @@ def extract_features(
     l_sh = keypoints[KP_LEFT_SHOULDER]
     r_sh = keypoints[KP_RIGHT_SHOULDER]
 
-    required = (nose, l_eye, r_eye, l_sh, r_sh)
-    if any(float(kp[2]) < min_conf for kp in required):
+    face_required = (nose, l_eye, r_eye)
+    shoulder_required = (l_sh, r_sh)
+    if any(float(kp[2]) < min_conf for kp in face_required):
         return None
+    if any(float(kp[2]) < shoulder_min_conf for kp in shoulder_required):
+        return None
+    required = face_required + shoulder_required
 
     nose_xy = (float(nose[1]), float(nose[0]))
     l_eye_xy = (float(l_eye[1]), float(l_eye[0]))
