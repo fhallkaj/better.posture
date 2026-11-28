@@ -89,6 +89,14 @@ Panel {
     return "󰠖"
   }
 
+  readonly property string barIssueText: {
+    if (bar && bar.vertical) return ""
+    if ((effectiveStatus === "amber" || effectiveStatus === "red") && primaryIssue !== "" && primaryIssue !== "none") {
+      return strings.t("issue.short." + primaryIssue)
+    }
+    return ""
+  }
+
   readonly property string barTimerText: {
     if (!svc || !showBarTimer || (bar && bar.vertical)) return ""
     if (effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "missingDeps" || effectiveStatus === "uncalibrated") return ""
@@ -182,8 +190,18 @@ Panel {
     }
 
     PlainText {
+      visible: root.barIssueText !== ""
+      text: root.barIssueText
+      color: root.effectiveStatus === "red" ? "#FF6B6B" : "#FF9F1C"
+      font.family: root.fontFamily
+      font.bold: true
+      font.pixelSize: Style.font.bodySmall
+      anchors.verticalCenter: parent.verticalCenter
+    }
+
+    PlainText {
       visible: root.barTimerText !== ""
-      text: root.barTimerText
+      text: root.barIssueText !== "" ? ("· " + root.barTimerText) : root.barTimerText
       color: root.effectiveStatus === "red" ? "#FF6B6B"
         : (root.effectiveStatus === "amber" ? "#FF9F1C"
           : (root.svc && root.svc.sitBreakOverdue ? "#38BDF8" : root.barForeground))
