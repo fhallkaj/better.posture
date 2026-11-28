@@ -205,12 +205,12 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(388))
-    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(640))
+    contentWidth: panel.fittedContentWidth(Style.space(396))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(720))
 
     content: PanelKeyCatcher {
       id: keyCatcher
-      implicitHeight: Math.min(Style.space(620), contentColumn.implicitHeight)
+      implicitHeight: Math.min(Style.space(700), contentColumn.implicitHeight)
       anchors.fill: parent
 
       onCloseRequested: root.close()
@@ -234,7 +234,7 @@ Panel {
         Column {
           id: contentColumn
           width: flick.width
-          spacing: Style.space(14)
+          spacing: Style.space(11)
 
           // Reactive helper values recomputed on service ticks
           readonly property int rev: root.svc ? root.svc.stateRevision : 0
@@ -261,7 +261,7 @@ Panel {
           Column {
             visible: !root.svc || !root.svc.calibrationOpen
             width: parent.width
-            spacing: Style.space(14)
+            spacing: Style.space(11)
 
             // 2a. Missing dependencies onboarding banner
             Rectangle {
@@ -835,10 +835,10 @@ Panel {
                 }
               }
 
-              // 7-day good-posture % bar chart
+              // 7-day good-posture % bar chart with full-height background tracks
               Row {
                 width: parent.width
-                height: Style.space(52)
+                height: Style.space(58)
                 spacing: Style.space(6)
 
                 Repeater {
@@ -846,21 +846,34 @@ Panel {
 
                   delegate: Item {
                     required property var modelData
+                    readonly property real trackH: parent.height - Style.space(18)
                     width: (contentColumn.width - Style.space(36)) / 7
                     height: parent.height
 
+                    // Background track pill
                     Rectangle {
+                      id: dayTrack
                       anchors.bottom: dayLbl.top
-                      anchors.bottomMargin: Style.space(4)
+                      anchors.bottomMargin: Style.space(5)
                       anchors.horizontalCenter: parent.horizontalCenter
-                      width: Math.max(Style.space(14), parent.width * 0.6)
-                      height: modelData.percent < 0
-                        ? Style.space(4)
-                        : Math.max(Style.space(6), Math.round((parent.height - Style.space(18)) * (modelData.percent / 100.0)))
-                      radius: Math.min(Style.space(3), Style.cornerRadius)
-                      color: modelData.percent < 0
-                        ? Util.alpha(root.foreground, 0.14)
-                        : (modelData.percent >= 80 ? Commons.Color.accent : (modelData.percent >= 60 ? "#FF9F1C" : "#FF3B30"))
+                      width: Style.space(14)
+                      height: parent.trackH
+                      radius: Style.space(4)
+                      color: Util.alpha(root.foreground, 0.10)
+
+                      // Filled bar rising from bottom
+                      Rectangle {
+                        visible: modelData.percent >= 0
+                        anchors.bottom: parent.bottom
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        height: modelData.percent < 0
+                          ? 0
+                          : Math.max(Style.space(6), Math.round(parent.height * (modelData.percent / 100.0)))
+                        radius: parent.radius
+                        color: modelData.percent >= 80 ? Commons.Color.accent
+                          : (modelData.percent >= 60 ? "#FF9F1C" : "#FF3B30")
+                      }
                     }
 
                     PlainText {
