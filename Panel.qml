@@ -130,8 +130,24 @@ Panel {
   }
 
   // Bar button sizing
-  implicitWidth: bar && bar.vertical ? bar.barSize : (barRow.implicitWidth + Style.space(12))
+  implicitWidth: bar && bar.vertical ? bar.barSize : (barRow.implicitWidth + Style.space(14))
   implicitHeight: bar ? bar.barSize : Style.space(28)
+
+  // Subtle warm pill highlight behind icon+timer during amber/red posture alert
+  Rectangle {
+    anchors.fill: parent
+    anchors.topMargin: Style.space(3)
+    anchors.bottomMargin: Style.space(3)
+    radius: Math.min(Style.space(6), Style.cornerRadius > 0 ? Style.cornerRadius : Style.space(5))
+    visible: root.effectiveStatus === "amber" || root.effectiveStatus === "red"
+    color: root.effectiveStatus === "red"
+      ? Util.alpha("#FF3B30", 0.24)
+      : Util.alpha("#FF9F1C", 0.20)
+    border.width: 1
+    border.color: root.effectiveStatus === "red"
+      ? Util.alpha("#FF3B30", 0.55)
+      : Util.alpha("#FF9F1C", 0.48)
+  }
 
   Row {
     id: barRow
@@ -139,21 +155,17 @@ Panel {
     spacing: Style.space(5)
 
     Item {
-      width: glyphText.implicitWidth + Style.space(4)
-      height: glyphText.implicitHeight
+      width: Style.space(18)
+      height: Style.space(18)
       anchors.verticalCenter: parent.verticalCenter
 
-      PlainText {
-        id: glyphText
+      PostureIcon {
         anchors.centerIn: parent
-        text: root.barGlyph
+        iconSize: Math.max(14, Style.space(15))
         color: root.statusColor
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body + 2
-
-        Behavior on color {
-          ColorAnimation { duration: Style.duration(160) }
-        }
+        mode: root.postureMode
+        hunched: root.effectiveStatus === "grace" || root.effectiveStatus === "amber" || root.effectiveStatus === "red"
+        paused: root.effectiveStatus === "paused" || root.effectiveStatus === "snoozed" || root.effectiveStatus === "cameraBusy"
       }
 
       // Small state dot for immediate peripheral cue
@@ -172,7 +184,9 @@ Panel {
     PlainText {
       visible: root.barTimerText !== ""
       text: root.barTimerText
-      color: root.svc && root.svc.sitBreakOverdue ? "#38BDF8" : root.barForeground
+      color: root.effectiveStatus === "red" ? "#FF6B6B"
+        : (root.effectiveStatus === "amber" ? "#FF9F1C"
+          : (root.svc && root.svc.sitBreakOverdue ? "#38BDF8" : root.barForeground))
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
       anchors.verticalCenter: parent.verticalCenter
@@ -499,12 +513,24 @@ Panel {
                   ? Util.alpha("#34D399", 0.2)
                   : (modeMouse.containsMouse ? root.hoverFill : root.surfaceFill)
 
-                PlainText {
+                Row {
                   anchors.centerIn: parent
-                  text: root.postureMode === "standing" ? "󰙃 " + strings.t("mode.standing") : "󰠖 " + strings.t("mode.seated")
-                  color: root.postureMode === "standing" ? "#34D399" : root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                  spacing: Style.space(5)
+
+                  PostureIcon {
+                    iconSize: Style.space(13)
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.postureMode === "standing" ? "#34D399" : root.foreground
+                    mode: root.postureMode
+                  }
+
+                  PlainText {
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.postureMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")
+                    color: root.postureMode === "standing" ? "#34D399" : root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
                 }
 
                 MouseArea {
