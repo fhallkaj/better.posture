@@ -75,7 +75,7 @@ Item {
         gradient: Gradient {
           orientation: Gradient.Vertical
           GradientStop { position: 0.0; color: root.edgeColor }
-          GradientStop { position: 0.42; color: Qt.rgba(root.edgeColor.r, root.edgeColor.g, root.edgeColor.b, 0.32) }
+          GradientStop { position: 0.45; color: Qt.rgba(root.edgeColor.r, root.edgeColor.g, root.edgeColor.b, 0.52) }
           GradientStop { position: 1.0; color: "transparent" }
         }
       }
@@ -89,7 +89,7 @@ Item {
         gradient: Gradient {
           orientation: Gradient.Vertical
           GradientStop { position: 0.0; color: "transparent" }
-          GradientStop { position: 0.58; color: Qt.rgba(root.edgeColor.r, root.edgeColor.g, root.edgeColor.b, 0.32) }
+          GradientStop { position: 0.55; color: Qt.rgba(root.edgeColor.r, root.edgeColor.g, root.edgeColor.b, 0.52) }
           GradientStop { position: 1.0; color: root.edgeColor }
         }
       }
@@ -103,7 +103,7 @@ Item {
         gradient: Gradient {
           orientation: Gradient.Horizontal
           GradientStop { position: 0.0; color: root.edgeColor }
-          GradientStop { position: 0.42; color: Qt.rgba(root.edgeColor.r, root.edgeColor.g, root.edgeColor.b, 0.32) }
+          GradientStop { position: 0.45; color: Qt.rgba(root.edgeColor.r, root.edgeColor.g, root.edgeColor.b, 0.52) }
           GradientStop { position: 1.0; color: "transparent" }
         }
       }
@@ -117,7 +117,7 @@ Item {
         gradient: Gradient {
           orientation: Gradient.Horizontal
           GradientStop { position: 0.0; color: "transparent" }
-          GradientStop { position: 0.58; color: Qt.rgba(root.edgeColor.r, root.edgeColor.g, root.edgeColor.b, 0.32) }
+          GradientStop { position: 0.55; color: Qt.rgba(root.edgeColor.r, root.edgeColor.g, root.edgeColor.b, 0.52) }
           GradientStop { position: 1.0; color: root.edgeColor }
         }
       }

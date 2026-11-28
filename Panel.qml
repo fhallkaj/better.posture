@@ -995,6 +995,81 @@ Panel {
                   }
                 }
               }
+
+              // Units (m / ft) & Sound chime row
+              RowLayout {
+                width: parent.width
+                spacing: Style.space(6)
+
+                PlainText {
+                  text: strings.t("section.preferences")
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  Layout.fillWidth: true
+                }
+
+                // Distance unit pills (m default / ft)
+                Row {
+                  spacing: Style.space(4)
+
+                  Repeater {
+                    model: ["m", "ft"]
+
+                    delegate: Rectangle {
+                      required property string modelData
+                      readonly property bool selected: root.svc && root.svc.settings.distanceUnit === modelData
+                      width: unitLbl.implicitWidth + Style.space(12)
+                      height: Style.space(22)
+                      radius: Math.min(Style.space(4), Style.cornerRadius)
+                      color: selected ? Util.alpha(Commons.Color.accent, 0.24) : root.surfaceFill
+                      border.width: selected ? 1 : 0
+                      border.color: Commons.Color.accent
+
+                      PlainText {
+                        id: unitLbl
+                        anchors.centerIn: parent
+                        text: strings.t("unit." + modelData)
+                        color: selected ? root.foreground : root.dim
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.caption
+                      }
+
+                      MouseArea {
+                        anchors.fill: parent
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: if (root.svc) root.svc.updateSetting("distanceUnit", modelData)
+                      }
+                    }
+                  }
+                }
+
+                // Sound chime toggle
+                Rectangle {
+                  readonly property bool soundOn: !root.svc || root.svc.settings.soundCues !== false
+                  width: sndLbl.implicitWidth + Style.space(14)
+                  height: Style.space(22)
+                  radius: Math.min(Style.space(4), Style.cornerRadius)
+                  color: soundOn ? Util.alpha(Commons.Color.accent, 0.24) : root.surfaceFill
+                  border.width: soundOn ? 1 : 0
+                  border.color: Commons.Color.accent
+
+                  PlainText {
+                    id: sndLbl
+                    anchors.centerIn: parent
+                    text: (soundOn ? "󰕾 " : "󰖁 ") + (soundOn ? strings.t("action.soundOn") : strings.t("action.soundOff"))
+                    color: soundOn ? root.foreground : root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: if (root.svc) root.svc.updateSetting("soundCues", !soundOn)
+                  }
+                }
+              }
             }
           }
         }

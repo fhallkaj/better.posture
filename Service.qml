@@ -311,9 +311,19 @@ Item {
     sendWorkerCommand({ cmd: "list_cameras" })
   }
 
+  function playSound(cue) {
+    if (!settings.soundCues) return
+    var file = cue === "done"
+      ? "/usr/share/sounds/freedesktop/stereo/complete.oga"
+      : "/usr/share/sounds/freedesktop/stereo/audio-volume-change.oga"
+    var vol = cue === "done" ? "0.38" : "0.28"
+    Quickshell.execDetached(["pw-play", "--volume", vol, file])
+  }
+
   function triggerPill(ev) {
     if (overlaySuppressed) return
     if (ev.kind === "sitBreak") {
+      playSound("start")
       breakPill.show(
         "sitBreak",
         strings.t("pill.sitBreak.title"),
@@ -323,10 +333,16 @@ Item {
         ev.durationSec || 8
       )
     } else if (ev.kind === "eye") {
-      breakPill.show("eye", strings.t("pill.eye.title"), strings.t("pill.eye.body"), ev.durationSec || 20)
+      playSound("start")
+      var eyeBody = settings.distanceUnit === "ft"
+        ? strings.t("pill.eye.bodyImperial")
+        : strings.t("pill.eye.bodyMetric")
+      breakPill.show("eye", strings.t("pill.eye.title"), eyeBody, ev.durationSec || 20)
     } else if (ev.kind === "stretch") {
+      playSound("start")
       breakPill.show("stretch", strings.t("pill.stretch.title"), strings.t("pill.stretch.body"), ev.durationSec || 30)
     } else if (ev.kind === "hydration") {
+      playSound("start")
       breakPill.show("hydration", strings.t("pill.hydration.title"), strings.t("pill.hydration.body"), ev.durationSec || 6)
     }
   }
@@ -665,16 +681,33 @@ Item {
 
   // ------------------------------------------------------- overlays
 
+  property string testGlowOverride: ""
+
+  Timer {
+    id: testGlowTimer
+    interval: 4000
+    repeat: false
+    onTriggered: {
+      root.testGlowOverride = ""
+      root.refreshGlow()
+    }
+  }
+
   EdgeGlowOverlay {
     id: edgeGlow
-    glowMode: root.glowMode
-    targetOpacity: root.glowOpacity
+    glowMode: root.testGlowOverride !== "" ? root.testGlowOverride : root.glowMode
+    targetOpacity: root.testGlowOverride !== "" ? root.settings.edgeOpacity : root.glowOpacity
     thickness: root.settings.edgeThickness
-    pulsing: root.glowPulsing
+    pulsing: root.testGlowOverride === "red" ? true : root.glowPulsing
   }
 
   BreakPill {
     id: breakPill
+    onFinished: function(pillKind) {
+      if (pillKind === "eye" || pillKind === "stretch") {
+        root.playSound("done")
+      }
+    }
   }
 
   // ------------------------------------------------------- CLI / Hyprland IPC
@@ -721,6 +754,18 @@ Item {
 
     function markBreak(): string {
       root.markBreakTaken()
+      return "ok"
+    }
+
+    function testGlow(modeName: string): string {
+      var m = (modeName === "red" || modeName === "break_cyan") ? modeName : "amber"
+      root.testGlowOverride = m
+      testGlowTimer.restart()
+      return "testing:" + m
+    }
+
+    function testEye(): string {
+      root.triggerPill({ type: "pill", kind: "eye", durationSec: 20 })
       return "ok"
     }
 

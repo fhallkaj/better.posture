@@ -10,8 +10,10 @@ function defaultSettings() {
     graceSeconds: 15,
     redDelaySeconds: 45,
     recoverySeconds: 1.5,
-    edgeOpacity: 0.42,
-    edgeThickness: 48,
+    edgeOpacity: 0.52,
+    edgeThickness: 56,
+    distanceUnit: "m",
+    soundCues: true,
     showBarTimer: true,
     suppressFullscreen: true,
     suppressRecording: true,
@@ -38,8 +40,10 @@ function mergeSettings(raw) {
   base.graceSeconds = Math.max(3, Math.min(60, Number(base.graceSeconds) || 15))
   base.redDelaySeconds = Math.max(base.graceSeconds + 5, Math.min(180, Number(base.redDelaySeconds) || 45))
   base.recoverySeconds = Math.max(0.5, Math.min(10, Number(base.recoverySeconds) || 1.5))
-  base.edgeOpacity = Math.max(0.10, Math.min(0.85, Number(base.edgeOpacity) || 0.42))
-  base.edgeThickness = Math.max(20, Math.min(120, Math.round(Number(base.edgeThickness) || 48)))
+  base.edgeOpacity = Math.max(0.10, Math.min(0.85, Number(base.edgeOpacity) || 0.52))
+  base.edgeThickness = Math.max(20, Math.min(120, Math.round(Number(base.edgeThickness) || 56)))
+  base.distanceUnit = String(base.distanceUnit) === "ft" ? "ft" : "m"
+  base.soundCues = base.soundCues !== false
   base.sittingLimitMinutes = Math.max(15, Math.min(120, Math.round(Number(base.sittingLimitMinutes) || 45)))
   base.breakDurationMinutes = Math.max(1, Math.min(20, Math.round(Number(base.breakDurationMinutes) || 5)))
   base.eyeRuleMinutes = Math.max(10, Math.min(60, Math.round(Number(base.eyeRuleMinutes) || 20)))

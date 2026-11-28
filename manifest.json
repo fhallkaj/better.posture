@@ -33,8 +33,10 @@
       "graceSeconds": 15,
       "redDelaySeconds": 45,
       "recoverySeconds": 1.5,
-      "edgeOpacity": 0.42,
-      "edgeThickness": 48,
+      "edgeOpacity": 0.52,
+      "edgeThickness": 56,
+      "distanceUnit": "m",
+      "soundCues": true,
       "showBarTimer": true,
       "suppressFullscreen": true,
       "suppressRecording": true,
@@ -95,7 +97,24 @@
         "min": 20,
         "max": 120,
         "step": 4,
-        "defaultValue": 48
+        "defaultValue": 56
+      },
+      {
+        "key": "distanceUnit",
+        "type": "enum",
+        "label": "Distance unit",
+        "options": [
+          "m",
+          "ft"
+        ],
+        "defaultValue": "m",
+        "description": "Display 20-20-20 eye break distance in meters (6 m) or feet (20 ft)."
+      },
+      {
+        "key": "soundCues",
+        "type": "boolean",
+        "label": "Soft sound cues on break start and completion",
+        "defaultValue": true
       },
       {
         "key": "showBarTimer",

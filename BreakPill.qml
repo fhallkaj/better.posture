@@ -17,6 +17,8 @@ Item {
   property int totalSeconds: 0
   property int remainingSeconds: 0
 
+  signal finished(string pillKind)
+
   readonly property color accentColor: {
     if (kind === "sitBreak") return "#38BDF8"
     if (kind === "stretch") return "#FF9F1C"
@@ -52,7 +54,9 @@ Item {
     repeat: true
     onTriggered: {
       if (root.remainingSeconds <= 1) {
+        var doneKind = root.kind
         root.dismiss()
+        root.finished(doneKind)
       } else {
         root.remainingSeconds -= 1
       }
@@ -73,11 +77,13 @@ Item {
     shownLayer: WlrLayer.Overlay
     shownKeyboardFocus: WlrKeyboardFocus.None
     WlrLayershell.namespace: "better-posture-pill"
-    mask: Region {}
+    // Clicks pass straight through everywhere except the pill itself,
+    // allowing a quick click directly on the pill to dismiss it.
+    mask: Region { item: root.opened ? card : null }
 
     BorderSurface {
       id: card
-      width: Math.min(Style.space(390), Math.max(Style.space(260), contentCol.implicitWidth + Style.space(32)))
+      width: Math.min(Style.space(410), Math.max(Style.space(280), contentCol.implicitWidth + Style.space(32)))
       height: contentCol.implicitHeight + Style.space(24)
       anchors.horizontalCenter: parent.horizontalCenter
       anchors.bottom: parent.bottom
@@ -87,6 +93,12 @@ Item {
       radius: Style.cornerRadius
       opacity: root.animOpacity
       scale: root.opened ? 1.0 : 0.96
+
+      MouseArea {
+        anchors.fill: parent
+        cursorShape: Qt.PointingHandCursor
+        onClicked: root.dismiss()
+      }
 
       Behavior on scale {
         NumberAnimation {
@@ -118,7 +130,7 @@ Item {
 
           Column {
             spacing: Style.space(2)
-            width: parent.width - Style.space(32)
+            width: parent.width - Style.space(64)
 
             PlainText {
               text: root.title
@@ -138,6 +150,16 @@ Item {
               wrapMode: Text.WordWrap
               width: parent.width
             }
+          }
+
+          PlainText {
+            visible: root.remainingSeconds > 0
+            text: Commons.I18n.formatNumber(root.remainingSeconds) + "s"
+            color: root.accentColor
+            font.family: Style.font.family
+            font.bold: true
+            font.pixelSize: Style.font.body
+            anchors.verticalCenter: parent.verticalCenter
           }
         }
 
