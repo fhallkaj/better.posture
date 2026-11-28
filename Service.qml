@@ -513,9 +513,11 @@ Item {
         root.sendWorkerConfig()
       }
       var active = !root.shouldPauseCamera && root.workerStatus === "running"
-      var events = Model.tickErgonomics(root._state, root.settings, active, now)
+      var userAway = root.isLocked || root.isUserIdle
+      var events = Model.tickErgonomics(root._state, root.settings, active, now, userAway)
       for (var i = 0; i < events.length; i++) {
         if (events[i].type === "pill") root.triggerPill(events[i])
+        else if (events[i].type === "break_completed") root.saveStats()
       }
       root.syncSnapshot()
     }

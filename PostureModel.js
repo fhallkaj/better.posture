@@ -128,6 +128,7 @@ function createState() {
     badDurationSec: 0,
     goodRecoverySec: 0,
     awayDurationSec: 0,
+    absentSinceMs: 0,
     countedRedThisEpisode: false,
 
     mode: "seated",              // seated | standing
@@ -144,6 +145,7 @@ function createState() {
     hydrationElapsedSec: 0,
     recentRedTurtleMs: [],
     lastStretchPromptMs: 0,
+    lastTickMs: 0,
 
     stats: { days: {} }
   }
@@ -157,7 +159,8 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
 
   if (!frame || !frame.present) {
     state.present = false
-    state.awayDurationSec += dt
+    if (!state.absentSinceMs) state.absentSinceMs = nowMs
+    state.awayDurationSec = Math.max(state.awayDurationSec + dt, (nowMs - state.absentSinceMs) / 1000.0)
     state.goodRecoverySec = 0
     if (state.awayDurationSec >= 10.0) {
       state.postureStage = "away"
@@ -172,6 +175,7 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
 
   state.present = true
   state.awayDurationSec = 0
+  state.absentSinceMs = 0
 
   // Auto sit-stand baseline detection with 6s hold hysteresis
   if (cfg.autoStandDetect && frame.suggestedMode && frame.suggestedMode !== state.mode) {
@@ -253,32 +257,78 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
   return events
 }
 
-// Advance ergonomic timers by 1 second (called by a 1Hz timer in Service.qml).
-function tickErgonomics(state, settings, activeMonitoring, nowMs) {
+// Advance ergonomic timers using real wall-clock elapsed time (called at ~1Hz
+// by Service.qml). Handles three break sources cleanly:
+//   1. Camera sees user absent (present === false)
+//   2. Session locked or user idle (userAwayContext === true) even while camera is paused
+//   3. Laptop suspend / wall-clock jump (dtSec >= breakDurationMinutes * 60)
+function tickErgonomics(state, settings, activeMonitoring, nowMs, userAwayContext) {
   var cfg = mergeSettings(settings)
   var events = []
 
-  if (!activeMonitoring) return events
+  var prevMs = Number(state.lastTickMs) || 0
+  var dtSec = prevMs > 0 ? Math.max(0, (nowMs - prevMs) / 1000.0) : 1.0
+  state.lastTickMs = nowMs
 
   var day = ensureDay(state.stats, dateKeyFor(nowMs))
   var breakResetSec = cfg.breakDurationMinutes * 60
 
-  if (!state.present) {
-    // User stepped away from desk: credit toward break reset
-    if (state.sittingStreakSec > 0 && state.awayDurationSec >= breakResetSec) {
+  // Helper to reset streaks once a full break has elapsed
+  function completeBreak(source) {
+    if (state.sittingStreakSec > 0 || state.sitBreakOverdue) {
+      if (state.sittingStreakSec >= 300 || state.sitBreakOverdue) {
+        day.breaksTaken += 1
+      }
       state.sittingStreakSec = 0
       state.sitBreakOverdue = false
       state.sitBreakOverdueSec = 0
       state.lastSitBreakNudgeSec = -1
-      day.breaksTaken += 1
-      events.push({ type: "break_completed", source: "away" })
+      state.eyeElapsedSec = 0
+      events.push({ type: "break_completed", source: source })
+    }
+  }
+
+  // Case 1: Large wall-clock jump (e.g., laptop lid closed / suspend / resume)
+  if (dtSec >= 30.0) {
+    state.awayDurationSec += dtSec
+    state.badDurationSec = 0
+    state.postureStage = "good"
+    if (state.awayDurationSec >= breakResetSec) {
+      completeBreak("suspend")
+    }
+    return events
+  }
+
+  // Clamp normal tick delta so jitter never over-credits active sitting
+  var stepSec = Math.min(5.0, Math.max(0.1, dtSec))
+
+  // Case 2: Screen locked or OS idle — camera is paused, but away time still counts
+  if (userAwayContext) {
+    state.present = false
+    if (!state.absentSinceMs) state.absentSinceMs = nowMs - stepSec * 1000
+    state.awayDurationSec = Math.max(state.awayDurationSec, (nowMs - state.absentSinceMs) / 1000.0)
+    state.badDurationSec = 0
+    if (state.awayDurationSec >= breakResetSec) {
+      completeBreak("idle_or_lock")
+    }
+    return events
+  }
+
+  if (!activeMonitoring) return events
+
+  // Case 3: Camera running and user is absent from desk
+  if (!state.present) {
+    if (!state.absentSinceMs) state.absentSinceMs = nowMs - stepSec * 1000
+    state.awayDurationSec = Math.max(state.awayDurationSec, (nowMs - state.absentSinceMs) / 1000.0)
+    if (state.awayDurationSec >= breakResetSec) {
+      completeBreak("away")
     }
     return events
   }
 
   if (state.mode === "standing") {
-    day.standingSec += 1
-    state.standingStreakSec += 1
+    day.standingSec += stepSec
+    state.standingStreakSec += stepSec
     // Standing for >= 60s clears the sitting streak
     if (state.sittingStreakSec > 0 && state.standingStreakSec >= 60) {
       var hadOverdue = state.sitBreakOverdue || state.sittingStreakSec >= cfg.sittingLimitMinutes * 60
@@ -292,9 +342,9 @@ function tickErgonomics(state, settings, activeMonitoring, nowMs) {
       }
     }
   } else {
-    day.seatedSec += 1
+    day.seatedSec += stepSec
     state.standingStreakSec = 0
-    state.sittingStreakSec += 1
+    state.sittingStreakSec += stepSec
 
     var sitLimitSec = cfg.sittingLimitMinutes * 60
     if (state.sittingStreakSec >= sitLimitSec) {
@@ -315,7 +365,7 @@ function tickErgonomics(state, settings, activeMonitoring, nowMs) {
 
   // 20-20-20 Eye Rule
   if (cfg.eyeRuleEnabled) {
-    state.eyeElapsedSec += 1
+    state.eyeElapsedSec += stepSec
     if (state.eyeElapsedSec >= cfg.eyeRuleMinutes * 60) {
       state.eyeElapsedSec = 0
       events.push({ type: "pill", kind: "eye", durationSec: 20 })
@@ -324,7 +374,7 @@ function tickErgonomics(state, settings, activeMonitoring, nowMs) {
 
   // Hydration Reminder
   if (cfg.hydrationEnabled) {
-    state.hydrationElapsedSec += 1
+    state.hydrationElapsedSec += stepSec
     if (state.hydrationElapsedSec >= cfg.hydrationMinutes * 60) {
       state.hydrationElapsedSec = 0
       events.push({ type: "pill", kind: "hydration", durationSec: 6 })

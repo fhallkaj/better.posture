@@ -122,11 +122,50 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(s.sitBreakOverdue, false);
 }
 
-// 4. Markup neutralization regression check (per Omarchy plugin UI safety rules)
+// 4. Away during idle/lock or laptop suspend resets sitting streak & eye timer
+{
+  const s = Model.createState();
+  const cfg = { ...Model.defaultSettings(), sittingLimitMinutes: 45, breakDurationMinutes: 5 };
+  s.present = true;
+  s.mode = "seated";
+
+  let t = BASE_NOW;
+  for (let sec = 0; sec < 20 * 60; sec++) {
+    Model.tickErgonomics(s, cfg, true, t, false);
+    t += 1000;
+  }
+  assert.equal(Math.round(s.sittingStreakSec), 20 * 60);
+
+  // User locks screen / goes idle for 6 minutes (camera paused: activeMonitoring=false, userAway=true)
+  let resetFired = false;
+  for (let sec = 0; sec < 6 * 60; sec++) {
+    const ev = Model.tickErgonomics(s, cfg, false, t, true);
+    if (ev.some((e) => e.type === "break_completed" && e.source === "idle_or_lock")) resetFired = true;
+    t += 1000;
+  }
+  assert.equal(resetFired, true, "Lock/idle longer than break duration must reset sitting streak");
+  assert.equal(s.sittingStreakSec, 0);
+  assert.equal(s.eyeElapsedSec, 0);
+
+  // Laptop suspend / 15-minute wall-clock jump also resets sitting streak without inflating seated time
+  s.present = true;
+  s.awayDurationSec = 0;
+  for (let sec = 0; sec < 10 * 60; sec++) {
+    Model.tickErgonomics(s, cfg, true, t, false);
+    t += 1000;
+  }
+  assert.equal(Math.round(s.sittingStreakSec), 10 * 60);
+  t += 15 * 60 * 1000;
+  const wakeEv = Model.tickErgonomics(s, cfg, true, t, false);
+  assert.ok(wakeEv.some((e) => e.type === "break_completed" && e.source === "suspend"));
+  assert.equal(s.sittingStreakSec, 0);
+}
+
+// 5. Markup neutralization regression check (per Omarchy plugin UI safety rules)
 {
   const evil = '<img src="https://example.invalid/tracker"> <b>hello</b>\nworld';
   const safe = Model.sanitizeText(evil, 120);
   assert.ok(!safe.includes("<") && !safe.includes(">"));
 }
 
-console.log("PostureModel.js tests passed (4 suites)");
+console.log("PostureModel.js tests passed (5 suites)");
