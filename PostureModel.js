@@ -155,6 +155,7 @@ function createState() {
     prevMeterTurtle: null,
     prevMeterSlouch: null,
     motionEnergy: 0,
+    stretchMotionFrames: 0,
     lastTickMs: 0,
 
     stats: { days: {} }
@@ -222,7 +223,8 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
   state.primaryIssue = String(ev.primaryIssue || "none")
   state.issues = Array.isArray(ev.issues) ? ev.issues : []
 
-  // Detect deliberate neck/shoulder stretching motion (dynamic movement vs static slouch)
+  // Detect sustained, deliberate neck/shoulder stretching motion (requires
+  // multiple consecutive high-motion frames so normal glances or shifting never false-trigger)
   if (ev.meters) {
     var curTilt = Number(ev.meters.tilt && ev.meters.tilt.value) || 0
     var curTurtle = Number(ev.meters.turtleNeck && ev.meters.turtleNeck.value) || 0
@@ -231,10 +233,15 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
       var dTilt = Math.abs(curTilt - state.prevMeterTilt)
       var dTurtle = Math.abs(curTurtle - state.prevMeterTurtle)
       var dSlouch = Math.abs(curSlouch - state.prevMeterSlouch)
-      var frameMotion = (dTilt / 3.5) + (dTurtle / 7.0) + (dSlouch / 7.0)
-      state.motionEnergy = state.motionEnergy * 0.65 + frameMotion
-      if (state.motionEnergy >= 2.2) {
-        state.autoStretchUntilMs = Math.max(state.autoStretchUntilMs, nowMs + 8000)
+      var frameMotion = (dTilt / 4.5) + (dTurtle / 10.0) + (dSlouch / 10.0)
+      state.motionEnergy = state.motionEnergy * 0.60 + frameMotion
+      if (frameMotion >= 1.4) {
+        state.stretchMotionFrames = Math.min(10, state.stretchMotionFrames + 1)
+      } else {
+        state.stretchMotionFrames = Math.max(0, state.stretchMotionFrames - 1)
+      }
+      if (state.stretchMotionFrames >= 3 && state.motionEnergy >= 3.8) {
+        state.autoStretchUntilMs = Math.max(state.autoStretchUntilMs, nowMs + 4500)
       }
     }
     state.prevMeterTilt = curTilt
