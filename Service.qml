@@ -339,8 +339,10 @@ Item {
         : strings.t("pill.eye.bodyMetric")
       breakPill.show("eye", strings.t("pill.eye.title"), eyeBody, ev.durationSec || 20)
     } else if (ev.kind === "stretch") {
+      Model.startStretch(_state, ev.durationSec || 30, Date.now())
       playSound("start")
       breakPill.show("stretch", strings.t("pill.stretch.title"), strings.t("pill.stretch.body"), ev.durationSec || 30)
+      syncSnapshot()
     } else if (ev.kind === "hydration") {
       playSound("start")
       breakPill.show("hydration", strings.t("pill.hydration.title"), strings.t("pill.hydration.body"), ev.durationSec || 6)
@@ -758,10 +760,15 @@ Item {
     }
 
     function testGlow(modeName: string): string {
-      var m = (modeName === "red" || modeName === "break_cyan") ? modeName : "amber"
+      var m = (modeName === "red" || modeName === "break_cyan" || modeName === "stretch_green") ? modeName : "amber"
       root.testGlowOverride = m
       testGlowTimer.restart()
       return "testing:" + m
+    }
+
+    function stretch(): string {
+      root.triggerPill({ type: "pill", kind: "stretch", durationSec: 30 })
+      return "stretching:30s"
     }
 
     function testEye(): string {

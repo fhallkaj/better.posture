@@ -149,6 +149,12 @@ function createState() {
     hydrationElapsedSec: 0,
     recentRedTurtleMs: [],
     lastStretchPromptMs: 0,
+    stretchActiveUntilMs: 0,
+    autoStretchUntilMs: 0,
+    prevMeterTilt: null,
+    prevMeterTurtle: null,
+    prevMeterSlouch: null,
+    motionEnergy: 0,
     lastTickMs: 0,
 
     stats: { days: {} }
@@ -215,6 +221,37 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
   state.severity = Number(ev.severity) || 0
   state.primaryIssue = String(ev.primaryIssue || "none")
   state.issues = Array.isArray(ev.issues) ? ev.issues : []
+
+  // Detect deliberate neck/shoulder stretching motion (dynamic movement vs static slouch)
+  if (ev.meters) {
+    var curTilt = Number(ev.meters.tilt && ev.meters.tilt.value) || 0
+    var curTurtle = Number(ev.meters.turtleNeck && ev.meters.turtleNeck.value) || 0
+    var curSlouch = Number(ev.meters.slouch && ev.meters.slouch.value) || 0
+    if (state.prevMeterTilt !== null) {
+      var dTilt = Math.abs(curTilt - state.prevMeterTilt)
+      var dTurtle = Math.abs(curTurtle - state.prevMeterTurtle)
+      var dSlouch = Math.abs(curSlouch - state.prevMeterSlouch)
+      var frameMotion = (dTilt / 3.5) + (dTurtle / 7.0) + (dSlouch / 7.0)
+      state.motionEnergy = state.motionEnergy * 0.65 + frameMotion
+      if (state.motionEnergy >= 2.2) {
+        state.autoStretchUntilMs = Math.max(state.autoStretchUntilMs, nowMs + 8000)
+      }
+    }
+    state.prevMeterTilt = curTilt
+    state.prevMeterTurtle = curTurtle
+    state.prevMeterSlouch = curSlouch
+  }
+
+  // While stretching (guided or auto-detected), suppress posture warnings and show relaxing green
+  if (nowMs < Math.max(state.stretchActiveUntilMs, state.autoStretchUntilMs)) {
+    state.postureStage = "stretching"
+    state.badDurationSec = 0
+    state.goodRecoverySec = 0
+    state.primaryIssue = "none"
+    state.issues = []
+    state.countedRedThisEpisode = false
+    return events
+  }
 
   var day = ensureDay(state.stats, dateKeyFor(nowMs))
 
@@ -399,11 +436,28 @@ function markBreakTaken(state, nowMs) {
   state.lastSitBreakNudgeSec = -1
 }
 
+function startStretch(state, durationSec, nowMs) {
+  var dur = Math.max(5, Number(durationSec) || 30)
+  state.stretchActiveUntilMs = nowMs + dur * 1000
+  state.postureStage = "stretching"
+  state.badDurationSec = 0
+  state.primaryIssue = "none"
+  state.issues = []
+  state.countedRedThisEpisode = false
+}
+
 // Compute what EdgeGlowOverlay should display right now.
 function computeGlowState(state, settings, suppressed) {
   var cfg = mergeSettings(settings)
   if (suppressed) return { mode: "off", opacity: 0, pulsing: false }
 
+  if (state.postureStage === "stretching") {
+    return {
+      mode: "stretch_green",
+      opacity: cfg.edgeOpacity * 0.52,
+      pulsing: true
+    }
+  }
   if (state.postureStage === "red") {
     return {
       mode: "red",
@@ -449,6 +503,7 @@ if (typeof module !== "undefined" && module.exports) {
     applyFrame: applyFrame,
     tickErgonomics: tickErgonomics,
     markBreakTaken: markBreakTaken,
+    startStretch: startStretch,
     computeGlowState: computeGlowState,
     sanitizeText: sanitizeText
   }

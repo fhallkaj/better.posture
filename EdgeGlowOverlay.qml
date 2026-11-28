@@ -10,7 +10,7 @@ import qs.Ui
 Item {
   id: root
 
-  property string glowMode: "off"     // off | amber | red | break_cyan
+  property string glowMode: "off"     // off | amber | red | break_cyan | stretch_green
   property real targetOpacity: 0.0
   property int thickness: 48
   property bool pulsing: false
@@ -20,6 +20,7 @@ Item {
     if (glowMode === "red") return "#FF3B30"
     if (glowMode === "amber") return "#FF9F1C"
     if (glowMode === "break_cyan") return "#38BDF8"
+    if (glowMode === "stretch_green") return "#4ADE80"
     return "transparent"
   }
 

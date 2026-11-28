@@ -73,6 +73,7 @@ Panel {
   readonly property int standingStreakMin: svc ? Math.floor(svc.standingStreakSec / 60) : 0
 
   readonly property color statusColor: {
+    if (effectiveStatus === "stretching") return "#4ADE80"
     if (effectiveStatus === "red") return "#FF3B30"
     if (effectiveStatus === "amber" || effectiveStatus === "grace") return "#FF9F1C"
     if (effectiveStatus === "missingDeps" || effectiveStatus === "error") return "#FF6B6B"

@@ -161,11 +161,51 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(s.sittingStreakSec, 0);
 }
 
-// 5. Markup neutralization regression check (per Omarchy plugin UI safety rules)
+// 5. Active neck stretching motion triggers relaxing green glow instead of posture warning
+{
+  const s = Model.createState();
+  const cfg = Model.defaultSettings();
+  let t = BASE_NOW;
+  const sequence = [
+    { tilt: 2, turtle: 3, slouch: 2 },
+    { tilt: 14, turtle: 6, slouch: 4 },
+    { tilt: 3, turtle: 12, slouch: 3 },
+    { tilt: 16, turtle: 5, slouch: 8 }
+  ];
+  for (const m of sequence) {
+    Model.applyFrame(
+      s,
+      {
+        present: true,
+        calibrated: true,
+        eval: {
+          isBad: true,
+          primaryIssue: "tilt",
+          issues: ["tilt"],
+          severity: 1.4,
+          meters: {
+            tilt: { value: m.tilt, score: 1.3, unit: "deg" },
+            turtleNeck: { value: m.turtle, score: 0.4, unit: "%" },
+            slouch: { value: m.slouch, score: 0.3, unit: "%" },
+            proximity: { value: 0, score: 0, unit: "%" }
+          }
+        }
+      },
+      cfg,
+      0.9,
+      t
+    );
+    t += 900;
+  }
+  assert.equal(s.postureStage, "stretching");
+  assert.equal(Model.computeGlowState(s, cfg, false).mode, "stretch_green");
+}
+
+// 6. Markup neutralization regression check (per Omarchy plugin UI safety rules)
 {
   const evil = '<img src="https://example.invalid/tracker"> <b>hello</b>\nworld';
   const safe = Model.sanitizeText(evil, 120);
   assert.ok(!safe.includes("<") && !safe.includes(">"));
 }
 
-console.log("PostureModel.js tests passed (5 suites)");
+console.log("PostureModel.js tests passed (6 suites)");

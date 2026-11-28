@@ -1,6 +1,7 @@
 {
   "app.title": "Posture",
   "state.good": "Upright",
+  "state.stretching": "Stretching",
   "state.grace": "Drift detected",
   "state.amber": "Check posture",
   "state.red": "Fix posture",
