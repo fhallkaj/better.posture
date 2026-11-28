@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const Model = require(path.resolve(__dirname, "../../PostureModel.js"));
+
+const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
+
+// 1. Escalation: good -> grace (0-15s) -> amber (15-45s) -> red (>45s) -> quick recovery (1.5s)
+{
+  const s = Model.createState();
+  const cfg = Model.defaultSettings();
+  const badFrame = {
+    present: true,
+    calibrated: true,
+    eval: { isBad: true, primaryIssue: "turtleNeck", issues: ["turtleNeck"], severity: 1.4 }
+  };
+  const goodFrame = {
+    present: true,
+    calibrated: true,
+    eval: { isBad: false, primaryIssue: "none", issues: [], severity: 0.2 }
+  };
+
+  for (let i = 0; i < 10; i++) Model.applyFrame(s, badFrame, cfg, 1.0, BASE_NOW + i * 1000);
+  assert.equal(s.postureStage, "grace");
+  assert.equal(Model.computeGlowState(s, cfg, false).mode, "off");
+
+  for (let i = 10; i < 20; i++) Model.applyFrame(s, badFrame, cfg, 1.0, BASE_NOW + i * 1000);
+  assert.equal(s.postureStage, "amber");
+  assert.equal(Model.computeGlowState(s, cfg, false).mode, "amber");
+
+  for (let i = 20; i < 47; i++) Model.applyFrame(s, badFrame, cfg, 1.0, BASE_NOW + i * 1000);
+  assert.equal(s.postureStage, "red");
+  assert.equal(Model.computeGlowState(s, cfg, false).mode, "red");
+  assert.equal(Model.computeGlowState(s, cfg, true).mode, "off", "suppressed must turn glow off");
+
+  // Single 0.6s good frame should not flicker off immediately (hysteresis)
+  Model.applyFrame(s, goodFrame, cfg, 0.6, BASE_NOW + 48000);
+  assert.equal(s.postureStage, "red");
+
+  // Reaching >= 1.5s good posture clears immediately
+  Model.applyFrame(s, goodFrame, cfg, 1.0, BASE_NOW + 49000);
+  assert.equal(s.postureStage, "good");
+  assert.equal(Model.computeGlowState(s, cfg, false).mode, "off");
+}
+
+// 2. Micro-stretch nudge triggers after 3 red turtle-neck episodes within 30 minutes
+{
+  const s = Model.createState();
+  const cfg = { ...Model.defaultSettings(), graceSeconds: 3, redDelaySeconds: 8, microStretchAlerts: 3 };
+  const bad = {
+    present: true,
+    calibrated: true,
+    eval: { isBad: true, primaryIssue: "turtleNeck", issues: ["turtleNeck"], severity: 1.5 }
+  };
+  const good = {
+    present: true,
+    calibrated: true,
+    eval: { isBad: false, primaryIssue: "none", issues: [], severity: 0.1 }
+  };
+
+  let stretchFired = 0;
+  let t = BASE_NOW;
+  for (let ep = 0; ep < 3; ep++) {
+    for (let i = 0; i < 10; i++) {
+      const ev = Model.applyFrame(s, bad, cfg, 1.0, t);
+      stretchFired += ev.filter((e) => e.type === "pill" && e.kind === "stretch").length;
+      t += 1000;
+    }
+    for (let i = 0; i < 3; i++) {
+      Model.applyFrame(s, good, cfg, 1.0, t);
+      t += 1000;
+    }
+  }
+  assert.equal(stretchFired, 1, "Micro-stretch should fire once after 3 red turtle-neck episodes");
+}
+
+// 3. Sitting streak limit, cyan overdue pulse, and auto-reset via walking away or standing
+{
+  const s = Model.createState();
+  const cfg = {
+    ...Model.defaultSettings(),
+    sittingLimitMinutes: 45,
+    breakDurationMinutes: 5,
+    eyeRuleEnabled: true,
+    eyeRuleMinutes: 20,
+    hydrationEnabled: true,
+    hydrationMinutes: 60
+  };
+  s.present = true;
+  s.mode = "seated";
+
+  let eyeCount = 0;
+  let sitCount = 0;
+  let hydCount = 0;
+  for (let sec = 0; sec < 60 * 60; sec++) {
+    const ev = Model.tickErgonomics(s, cfg, true, BASE_NOW + sec * 1000);
+    for (const e of ev) {
+      if (e.kind === "eye") eyeCount++;
+      if (e.kind === "sitBreak") sitCount++;
+      if (e.kind === "hydration") hydCount++;
+    }
+  }
+  assert.equal(eyeCount, 3, "20-20-20 fires 3 times in 60m");
+  assert.equal(hydCount, 1, "hydration fires once in 60m");
+  assert.ok(sitCount >= 1, "sitting break fires at 45m");
+  assert.equal(s.sitBreakOverdue, true);
+  assert.equal(Model.computeGlowState(s, cfg, false).mode, "break_cyan");
+
+  // Switching to standing for 60s clears sitting streak and credits a break
+  s.mode = "standing";
+  let completed = false;
+  for (let sec = 0; sec < 65; sec++) {
+    const ev = Model.tickErgonomics(s, cfg, true, BASE_NOW + 3600000 + sec * 1000);
+    if (ev.some((e) => e.type === "break_completed" && e.source === "standing")) completed = true;
+  }
+  assert.equal(completed, true);
+  assert.equal(s.sittingStreakSec, 0);
+  assert.equal(s.sitBreakOverdue, false);
+}
+
+// 4. Markup neutralization regression check (per Omarchy plugin UI safety rules)
+{
+  const evil = '<img src="https://example.invalid/tracker"> <b>hello</b>\nworld';
+  const safe = Model.sanitizeText(evil, 120);
+  assert.ok(!safe.includes("<") && !safe.includes(">"));
+}
+
+console.log("PostureModel.js tests passed (4 suites)");

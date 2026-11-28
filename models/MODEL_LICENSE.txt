@@ -1,0 +1,5 @@
+Model: MoveNet SinglePose Thunder (Quantized ONNX)
+Source: https://huggingface.co/Xenova/movenet-singlepose-thunder/blob/main/onnx/model_quantized.onnx
+Original Upstream Model: Google MoveNet SinglePose Thunder v4 (TensorFlow Hub)
+License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+Expected SHA-256: f89aa8be6613060616d1e97cd54360503d6949a0d4022535f31173099d803753

@@ -1,0 +1,59 @@
+# better.posture
+
+A local, privacy-first **Omarchy shell plugin** that watches your posture and turtle neck (forward head posture) via your webcam at low FPS, cues you gently with a non-blocking **amber → red screen-edge glow**, and guides healthy sitting and ergonomic break habits.
+
+## Features
+
+- **100% Local & Offline:** Bundled MoveNet SinglePose Thunder quantized ONNX model (~6.7 MB). Zero cloud calls, zero telemetry, and zero webcam frames ever written to disk.
+- **5 Calibrated Posture Signals:**
+  - **Turtle neck (forward head posture)** — ear/eye-to-shoulder scale ratio + vertical neck compression (works even with headphones covering ears).
+  - **Slouching** — vertical head & shoulder sink below your calibrated upright baseline.
+  - **Head tilt & uneven shoulders** — signed roll and shoulder slope angles.
+  - **Screen proximity** — whole-torso leaning too close to the monitor.
+  - **Desk presence** — detects stepping away to pause alerts and credit standing/walking breaks automatically.
+- **Calm, Click-Through Screen-Edge Glow:**
+  - `15s` grace period → soft **amber/orange** edge vignette → deeper pulsing **red** after `45s` → fades away smoothly within `1.5s` once you sit upright.
+  - Focused monitor only; automatically suppressed in fullscreen apps (games/video) and during screen recording or screen sharing.
+- **Polite Webcam Yield:** Automatically releases `/dev/video*` whenever another app opens the camera (Zoom, Meet, OBS, Monologue), when the screen locks, or when idle — then resumes seamlessly afterward.
+- **Ergonomic Best Practices:**
+  - **Sitting streak limit** (default 45 min max → 5 min break; auto-resets on away/standing; optional cool cyan edge pulse when overdue).
+  - **20-20-20 eye strain rule** (every 20 min, 20s countdown pill).
+  - **Micro-stretch / neck roll prompt** after repeated red turtle-neck episodes.
+  - **Standing-desk mode** with dual **Seated** and **Standing** baselines and optional auto-detection.
+  - **Hydration reminders** (default every 60 min).
+- **Bar Widget, Live Coaching & 7-Day Stats:** Compact bar icon + sitting timer, interactive live skeleton calibration view, real-time coaching meters, 7-day posture trend, and CLI/Hyprland IPC.
+
+## Installation
+
+1. Install the Arch vision runtime packages (no TensorFlow required):
+   ```bash
+   omarchy pkg add python-onnxruntime-cpu python-opencv
+   ```
+2. Add and enable the plugin:
+   ```bash
+   omarchy plugin add <git-url> --enable
+   ```
+3. Click the **Posture** icon in your bar and run the 3-second **Calibrate** flow (and optionally calibrate a **Standing** baseline too).
+
+## CLI / Hyprland Keybindings
+
+```bash
+omarchy-shell better.posture toggle              # Pause / resume monitoring
+omarchy-shell better.posture snooze 15           # Snooze for 15 minutes (or "tomorrow")
+omarchy-shell better.posture mode standing       # Switch to standing baseline ("seated" | "standing")
+omarchy-shell better.posture calibrate seated    # Open calibration overlay for seated baseline
+omarchy-shell better.posture markBreak           # Manually mark sitting break taken
+omarchy-shell better.posture status              # JSON status & today's stats
+omarchy-shell better.posture.panel toggle        # Toggle the bar popup panel
+```
+
+## Development & Verification
+
+```bash
+./scripts/verify.sh       # Manifest validation, ONNX checksum, Python & JS unit tests
+./scripts/install-dev.sh  # Symlink-free sync into ~/.config/omarchy/plugins/better.posture
+```
+
+## License
+
+Plugin code: MIT. Bundled MoveNet SinglePose Thunder ONNX weights: Apache-2.0 (see `models/MODEL_LICENSE.txt`).

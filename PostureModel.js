@@ -1,0 +1,401 @@
+// Pure state machine for posture escalation, ergonomic break schedulers, and
+// local 7-day statistics aggregation. Shared between QML (Service.qml / Panel.qml)
+// and automated Node unit tests.
+
+function defaultSettings() {
+  return {
+    enabled: true,
+    cameraDevice: "auto",
+    sensitivity: "balanced",
+    graceSeconds: 15,
+    redDelaySeconds: 45,
+    recoverySeconds: 1.5,
+    edgeOpacity: 0.42,
+    edgeThickness: 48,
+    showBarTimer: true,
+    suppressFullscreen: true,
+    suppressRecording: true,
+    autoStandDetect: true,
+    sittingLimitMinutes: 45,
+    breakDurationMinutes: 5,
+    breakEdgePulse: true,
+    eyeRuleEnabled: true,
+    eyeRuleMinutes: 20,
+    microStretchEnabled: true,
+    microStretchAlerts: 3,
+    hydrationEnabled: true,
+    hydrationMinutes: 60,
+    idlePauseSeconds: 180
+  }
+}
+
+function mergeSettings(raw) {
+  var base = defaultSettings()
+  if (!raw || typeof raw !== "object") return base
+  for (var k in base) {
+    if (raw[k] !== undefined && raw[k] !== null) base[k] = raw[k]
+  }
+  base.graceSeconds = Math.max(3, Math.min(60, Number(base.graceSeconds) || 15))
+  base.redDelaySeconds = Math.max(base.graceSeconds + 5, Math.min(180, Number(base.redDelaySeconds) || 45))
+  base.recoverySeconds = Math.max(0.5, Math.min(10, Number(base.recoverySeconds) || 1.5))
+  base.edgeOpacity = Math.max(0.10, Math.min(0.85, Number(base.edgeOpacity) || 0.42))
+  base.edgeThickness = Math.max(20, Math.min(120, Math.round(Number(base.edgeThickness) || 48)))
+  base.sittingLimitMinutes = Math.max(15, Math.min(120, Math.round(Number(base.sittingLimitMinutes) || 45)))
+  base.breakDurationMinutes = Math.max(1, Math.min(20, Math.round(Number(base.breakDurationMinutes) || 5)))
+  base.eyeRuleMinutes = Math.max(10, Math.min(60, Math.round(Number(base.eyeRuleMinutes) || 20)))
+  base.microStretchAlerts = Math.max(2, Math.min(10, Math.round(Number(base.microStretchAlerts) || 3)))
+  base.hydrationMinutes = Math.max(20, Math.min(180, Math.round(Number(base.hydrationMinutes) || 60)))
+  base.idlePauseSeconds = Math.max(30, Math.min(1800, Math.round(Number(base.idlePauseSeconds) || 180)))
+  if (["low", "balanced", "strict"].indexOf(String(base.sensitivity)) === -1) base.sensitivity = "balanced"
+  return base
+}
+
+function dateKeyFor(nowMs) {
+  var d = new Date(nowMs)
+  var y = d.getFullYear()
+  var m = String(d.getMonth() + 1)
+  var day = String(d.getDate())
+  if (m.length < 2) m = "0" + m
+  if (day.length < 2) day = "0" + day
+  return y + "-" + m + "-" + day
+}
+
+function emptyDay() {
+  return {
+    goodSec: 0,
+    badSec: 0,
+    seatedSec: 0,
+    standingSec: 0,
+    turtleAlerts: 0,
+    breaksTaken: 0
+  }
+}
+
+function ensureDay(statsStore, key) {
+  if (!statsStore.days || typeof statsStore.days !== "object") statsStore.days = {}
+  if (!statsStore.days[key]) statsStore.days[key] = emptyDay()
+  return statsStore.days[key]
+}
+
+function pruneStats(statsStore, nowMs) {
+  if (!statsStore || !statsStore.days) return { days: {} }
+  var cutoffMs = nowMs - 14 * 86400 * 1000
+  var cutoffKey = dateKeyFor(cutoffMs)
+  var pruned = { days: {} }
+  for (var k in statsStore.days) {
+    if (k >= cutoffKey && statsStore.days[k]) pruned.days[k] = statsStore.days[k]
+  }
+  return pruned
+}
+
+function goodPosturePercent(day) {
+  if (!day) return 100
+  var total = (Number(day.goodSec) || 0) + (Number(day.badSec) || 0)
+  if (total < 10) return 100
+  return Math.round(((Number(day.goodSec) || 0) / total) * 100)
+}
+
+function last7Days(statsStore, nowMs) {
+  var out = []
+  var days = statsStore && statsStore.days ? statsStore.days : {}
+  for (var i = 6; i >= 0; i--) {
+    var ts = nowMs - i * 86400 * 1000
+    var key = dateKeyFor(ts)
+    var d = days[key] || emptyDay()
+    var total = (Number(d.goodSec) || 0) + (Number(d.badSec) || 0)
+    var dt = new Date(ts)
+    var shortNames = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+    out.push({
+      key: key,
+      label: shortNames[dt.getDay()],
+      percent: total >= 10 ? goodPosturePercent(d) : -1,
+      turtleAlerts: Number(d.turtleAlerts) || 0,
+      seatedMin: Math.round((Number(d.seatedSec) || 0) / 60),
+      standingMin: Math.round((Number(d.standingSec) || 0) / 60),
+      breaksTaken: Number(d.breaksTaken) || 0
+    })
+  }
+  return out
+}
+
+function createState() {
+  return {
+    postureStage: "good",        // good | grace | amber | red | away | uncalibrated
+    primaryIssue: "none",
+    issues: [],
+    severity: 0,
+    present: false,
+    badDurationSec: 0,
+    goodRecoverySec: 0,
+    awayDurationSec: 0,
+    countedRedThisEpisode: false,
+
+    mode: "seated",              // seated | standing
+    modeSwitchCandidate: "",
+    modeSwitchHoldSec: 0,
+
+    sittingStreakSec: 0,
+    standingStreakSec: 0,
+    sitBreakOverdue: false,
+    sitBreakOverdueSec: 0,
+    lastSitBreakNudgeSec: -1,
+
+    eyeElapsedSec: 0,
+    hydrationElapsedSec: 0,
+    recentRedTurtleMs: [],
+    lastStretchPromptMs: 0,
+
+    stats: { days: {} }
+  }
+}
+
+// Advance posture escalation from a new vision frame sample.
+function applyFrame(state, frame, settings, dtSec, nowMs) {
+  var cfg = mergeSettings(settings)
+  var dt = Math.max(0.05, Math.min(5.0, Number(dtSec) || 0.65))
+  var events = []
+
+  if (!frame || !frame.present) {
+    state.present = false
+    state.awayDurationSec += dt
+    state.goodRecoverySec = 0
+    if (state.awayDurationSec >= 10.0) {
+      state.postureStage = "away"
+      state.badDurationSec = 0
+      state.primaryIssue = "none"
+      state.issues = []
+      state.severity = 0
+      state.countedRedThisEpisode = false
+    }
+    return events
+  }
+
+  state.present = true
+  state.awayDurationSec = 0
+
+  // Auto sit-stand baseline detection with 6s hold hysteresis
+  if (cfg.autoStandDetect && frame.suggestedMode && frame.suggestedMode !== state.mode) {
+    if (state.modeSwitchCandidate === frame.suggestedMode) {
+      state.modeSwitchHoldSec += dt
+      if (state.modeSwitchHoldSec >= 6.0) {
+        state.mode = frame.suggestedMode
+        state.modeSwitchCandidate = ""
+        state.modeSwitchHoldSec = 0
+        state.badDurationSec = 0
+        state.postureStage = "good"
+        events.push({ type: "mode_switched", mode: state.mode })
+      }
+    } else {
+      state.modeSwitchCandidate = frame.suggestedMode
+      state.modeSwitchHoldSec = dt
+    }
+  } else {
+    state.modeSwitchCandidate = ""
+    state.modeSwitchHoldSec = 0
+  }
+
+  if (!frame.calibrated || !frame.eval) {
+    state.postureStage = "uncalibrated"
+    state.badDurationSec = 0
+    state.primaryIssue = "none"
+    state.issues = []
+    state.severity = 0
+    return events
+  }
+
+  var ev = frame.eval
+  state.severity = Number(ev.severity) || 0
+  state.primaryIssue = String(ev.primaryIssue || "none")
+  state.issues = Array.isArray(ev.issues) ? ev.issues : []
+
+  var day = ensureDay(state.stats, dateKeyFor(nowMs))
+
+  if (ev.isBad) {
+    state.goodRecoverySec = 0
+    state.badDurationSec += dt
+    day.badSec += dt
+
+    if (state.badDurationSec >= cfg.redDelaySeconds) {
+      state.postureStage = "red"
+      if (!state.countedRedThisEpisode) {
+        state.countedRedThisEpisode = true
+        if (state.issues.indexOf("turtleNeck") !== -1) {
+          day.turtleAlerts += 1
+          state.recentRedTurtleMs.push(nowMs)
+          // Prune turtle-neck episodes older than 30 min
+          var windowStart = nowMs - 30 * 60 * 1000
+          state.recentRedTurtleMs = state.recentRedTurtleMs.filter(function(t) { return t >= windowStart })
+          if (cfg.microStretchEnabled
+              && state.recentRedTurtleMs.length >= cfg.microStretchAlerts
+              && (nowMs - state.lastStretchPromptMs) >= 30 * 60 * 1000) {
+            state.lastStretchPromptMs = nowMs
+            events.push({ type: "pill", kind: "stretch", durationSec: 30 })
+          }
+        }
+      }
+    } else if (state.badDurationSec >= cfg.graceSeconds) {
+      state.postureStage = "amber"
+    } else {
+      state.postureStage = "grace"
+    }
+  } else {
+    day.goodSec += dt
+    state.goodRecoverySec += dt
+    if (state.postureStage === "good" || state.goodRecoverySec >= cfg.recoverySeconds) {
+      state.postureStage = "good"
+      state.badDurationSec = 0
+      state.primaryIssue = "none"
+      state.issues = []
+      state.countedRedThisEpisode = false
+    }
+  }
+
+  return events
+}
+
+// Advance ergonomic timers by 1 second (called by a 1Hz timer in Service.qml).
+function tickErgonomics(state, settings, activeMonitoring, nowMs) {
+  var cfg = mergeSettings(settings)
+  var events = []
+
+  if (!activeMonitoring) return events
+
+  var day = ensureDay(state.stats, dateKeyFor(nowMs))
+  var breakResetSec = cfg.breakDurationMinutes * 60
+
+  if (!state.present) {
+    // User stepped away from desk: credit toward break reset
+    if (state.sittingStreakSec > 0 && state.awayDurationSec >= breakResetSec) {
+      state.sittingStreakSec = 0
+      state.sitBreakOverdue = false
+      state.sitBreakOverdueSec = 0
+      state.lastSitBreakNudgeSec = -1
+      day.breaksTaken += 1
+      events.push({ type: "break_completed", source: "away" })
+    }
+    return events
+  }
+
+  if (state.mode === "standing") {
+    day.standingSec += 1
+    state.standingStreakSec += 1
+    // Standing for >= 60s clears the sitting streak
+    if (state.sittingStreakSec > 0 && state.standingStreakSec >= 60) {
+      var hadOverdue = state.sitBreakOverdue || state.sittingStreakSec >= cfg.sittingLimitMinutes * 60
+      state.sittingStreakSec = 0
+      state.sitBreakOverdue = false
+      state.sitBreakOverdueSec = 0
+      state.lastSitBreakNudgeSec = -1
+      if (hadOverdue) {
+        day.breaksTaken += 1
+        events.push({ type: "break_completed", source: "standing" })
+      }
+    }
+  } else {
+    day.seatedSec += 1
+    state.standingStreakSec = 0
+    state.sittingStreakSec += 1
+
+    var sitLimitSec = cfg.sittingLimitMinutes * 60
+    if (state.sittingStreakSec >= sitLimitSec) {
+      state.sitBreakOverdue = true
+      state.sitBreakOverdueSec = state.sittingStreakSec - sitLimitSec
+      if (state.lastSitBreakNudgeSec < 0 || (state.sittingStreakSec - state.lastSitBreakNudgeSec) >= 600) {
+        state.lastSitBreakNudgeSec = state.sittingStreakSec
+        events.push({
+          type: "pill",
+          kind: "sitBreak",
+          durationSec: 8,
+          seatedMin: Math.round(state.sittingStreakSec / 60),
+          breakMin: cfg.breakDurationMinutes
+        })
+      }
+    }
+  }
+
+  // 20-20-20 Eye Rule
+  if (cfg.eyeRuleEnabled) {
+    state.eyeElapsedSec += 1
+    if (state.eyeElapsedSec >= cfg.eyeRuleMinutes * 60) {
+      state.eyeElapsedSec = 0
+      events.push({ type: "pill", kind: "eye", durationSec: 20 })
+    }
+  }
+
+  // Hydration Reminder
+  if (cfg.hydrationEnabled) {
+    state.hydrationElapsedSec += 1
+    if (state.hydrationElapsedSec >= cfg.hydrationMinutes * 60) {
+      state.hydrationElapsedSec = 0
+      events.push({ type: "pill", kind: "hydration", durationSec: 6 })
+    }
+  }
+
+  return events
+}
+
+function markBreakTaken(state, nowMs) {
+  var day = ensureDay(state.stats, dateKeyFor(nowMs))
+  if (state.sittingStreakSec >= 300 || state.sitBreakOverdue) {
+    day.breaksTaken += 1
+  }
+  state.sittingStreakSec = 0
+  state.sitBreakOverdue = false
+  state.sitBreakOverdueSec = 0
+  state.lastSitBreakNudgeSec = -1
+}
+
+// Compute what EdgeGlowOverlay should display right now.
+function computeGlowState(state, settings, suppressed) {
+  var cfg = mergeSettings(settings)
+  if (suppressed) return { mode: "off", opacity: 0, pulsing: false }
+
+  if (state.postureStage === "red") {
+    return {
+      mode: "red",
+      opacity: Math.min(0.85, cfg.edgeOpacity * 1.25),
+      pulsing: true
+    }
+  }
+  if (state.postureStage === "amber") {
+    return {
+      mode: "amber",
+      opacity: cfg.edgeOpacity * 0.82,
+      pulsing: false
+    }
+  }
+  if (cfg.breakEdgePulse && state.sitBreakOverdue && state.sitBreakOverdueSec >= 300 && state.present) {
+    return {
+      mode: "break_cyan",
+      opacity: cfg.edgeOpacity * 0.62,
+      pulsing: true
+    }
+  }
+  return { mode: "off", opacity: 0, pulsing: false }
+}
+
+// Sanitize dynamic strings before passing to shared tooltips/notifications.
+function sanitizeText(raw, maxLen) {
+  var s = String(raw === undefined || raw === null ? "" : raw)
+  s = s.replace(/[<>]/g, "").replace(/[\x00-\x1f\x7f]/g, " ").trim()
+  var limit = maxLen || 160
+  return s.length > limit ? s.slice(0, limit - 1) + "…" : s
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    defaultSettings: defaultSettings,
+    mergeSettings: mergeSettings,
+    dateKeyFor: dateKeyFor,
+    emptyDay: emptyDay,
+    pruneStats: pruneStats,
+    goodPosturePercent: goodPosturePercent,
+    last7Days: last7Days,
+    createState: createState,
+    applyFrame: applyFrame,
+    tickErgonomics: tickErgonomics,
+    markBreakTaken: markBreakTaken,
+    computeGlowState: computeGlowState,
+    sanitizeText: sanitizeText
+  }
+}

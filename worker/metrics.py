@@ -1,0 +1,354 @@
+"""Pure-geometry posture feature extraction, baseline calibration, and scoring.
+
+Operates on MoveNet 17-keypoint COCO outputs in isotropic normalized coordinates
+(square padded space [0, 1] x [0, 1]) so angles and ratios are undistorted by
+webcam aspect ratio.
+"""
+
+from __future__ import annotations
+
+import math
+import statistics
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+# MoveNet SinglePose COCO keypoint indices
+KP_NOSE = 0
+KP_LEFT_EYE = 1
+KP_RIGHT_EYE = 2
+KP_LEFT_EAR = 3
+KP_RIGHT_EAR = 4
+KP_LEFT_SHOULDER = 5
+KP_RIGHT_SHOULDER = 6
+
+# Anatomical average ratio between ear-to-ear span and inter-pupillary distance
+EAR_TO_EYE_RATIO = 2.15
+
+SENSITIVITY_THRESHOLDS: Dict[str, Dict[str, float]] = {
+    "low": {
+        "turtle_forward": 0.19,      # +19% head/shoulder ratio growth
+        "turtle_compress": 0.24,     # -24% neck vertical compression
+        "turtle_score": 1.0,
+        "slouch_drop": 0.20,         # 20% of shoulder width downward drop
+        "tilt_deg": 14.0,            # 14 deg head roll or shoulder tilt
+        "proximity_growth": 0.25,    # +25% overall shoulder width growth
+    },
+    "balanced": {
+        "turtle_forward": 0.13,      # +13% head/shoulder ratio growth
+        "turtle_compress": 0.17,     # -17% neck vertical compression
+        "turtle_score": 1.0,
+        "slouch_drop": 0.14,         # 14% of shoulder width downward drop
+        "tilt_deg": 10.0,            # 10 deg head roll or shoulder tilt
+        "proximity_growth": 0.18,    # +18% overall shoulder width growth
+    },
+    "strict": {
+        "turtle_forward": 0.09,      # +9% head/shoulder ratio growth
+        "turtle_compress": 0.12,     # -12% neck vertical compression
+        "turtle_score": 1.0,
+        "slouch_drop": 0.10,         # 10% of shoulder width downward drop
+        "tilt_deg": 7.0,             # 7 deg head roll or shoulder tilt
+        "proximity_growth": 0.12,    # +12% overall shoulder width growth
+    },
+}
+
+
+def _dist(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _horizontal_angle_deg(p1: Tuple[float, float], p2: Tuple[float, float]) -> float:
+    """Return signed tilt angle in [-90, 90] relative to horizontal.
+
+    Always orders left-to-right by x so mirrored or unmirrored camera frames
+    produce an angle near 0 degrees when level.
+    """
+    if p1[0] <= p2[0]:
+        dx = p2[0] - p1[0]
+        dy = p2[1] - p1[1]
+    else:
+        dx = p1[0] - p2[0]
+        dy = p1[1] - p2[1]
+    if dx < 1e-6:
+        return 0.0
+    return math.degrees(math.atan2(dy, dx))
+
+
+def extract_features(
+    keypoints: Sequence[Sequence[float]],
+    min_conf: float = 0.28,
+) -> Optional[Dict[str, Any]]:
+    """Extract scale-invariant upper-body posture features from 17 keypoints.
+
+    Each keypoint is [y, x, confidence] in isotropic square [0..1] space.
+    Returns None when the user is absent or framing is too incomplete.
+    """
+    if len(keypoints) < 7:
+        return None
+
+    nose = keypoints[KP_NOSE]
+    l_eye = keypoints[KP_LEFT_EYE]
+    r_eye = keypoints[KP_RIGHT_EYE]
+    l_ear = keypoints[KP_LEFT_EAR]
+    r_ear = keypoints[KP_RIGHT_EAR]
+    l_sh = keypoints[KP_LEFT_SHOULDER]
+    r_sh = keypoints[KP_RIGHT_SHOULDER]
+
+    required = (nose, l_eye, r_eye, l_sh, r_sh)
+    if any(float(kp[2]) < min_conf for kp in required):
+        return None
+
+    nose_xy = (float(nose[1]), float(nose[0]))
+    l_eye_xy = (float(l_eye[1]), float(l_eye[0]))
+    r_eye_xy = (float(r_eye[1]), float(r_eye[0]))
+    l_sh_xy = (float(l_sh[1]), float(l_sh[0]))
+    r_sh_xy = (float(r_sh[1]), float(r_sh[0]))
+
+    shoulder_width = _dist(l_sh_xy, r_sh_xy)
+    eye_width = _dist(l_eye_xy, r_eye_xy)
+
+    if shoulder_width < 0.05 or eye_width < 0.01:
+        return None
+
+    ear_reliable = float(l_ear[2]) >= 0.25 and float(r_ear[2]) >= 0.25
+    if ear_reliable:
+        l_ear_xy = (float(l_ear[1]), float(l_ear[0]))
+        r_ear_xy = (float(r_ear[1]), float(r_ear[0]))
+        ear_width = _dist(l_ear_xy, r_ear_xy)
+        # Blend ear span with eye-derived estimate to reduce occlusion noise
+        head_span = 0.65 * ear_width + 0.35 * (eye_width * EAR_TO_EYE_RATIO)
+    else:
+        ear_width = None
+        head_span = eye_width * EAR_TO_EYE_RATIO
+
+    sh_mid_x = 0.5 * (l_sh_xy[0] + r_sh_xy[0])
+    sh_mid_y = 0.5 * (l_sh_xy[1] + r_sh_xy[1])
+    eye_mid_x = 0.5 * (l_eye_xy[0] + r_eye_xy[0])
+    eye_mid_y = 0.5 * (l_eye_xy[1] + r_eye_xy[1])
+
+    # Positive when nose sits above shoulders (normal upright posture)
+    neck_height = sh_mid_y - nose_xy[1]
+    neck_length_norm = neck_height / shoulder_width
+    head_to_shoulder_ratio = head_span / shoulder_width
+
+    eye_roll_deg = _horizontal_angle_deg(l_eye_xy, r_eye_xy)
+    shoulder_tilt_deg = _horizontal_angle_deg(l_sh_xy, r_sh_xy)
+
+    # Framing check for calibration guidance: head and shoulders comfortably inside frame
+    framing_ok = (
+        0.10 <= eye_mid_y <= 0.62
+        and 0.20 <= sh_mid_x <= 0.80
+        and 0.14 <= shoulder_width <= 0.82
+        and neck_length_norm > 0.12
+    )
+
+    confidence = min(float(kp[2]) for kp in required)
+
+    return {
+        "present": True,
+        "confidence": round(confidence, 3),
+        "framingOk": framing_ok,
+        "shoulderWidth": shoulder_width,
+        "eyeWidth": eye_width,
+        "earWidth": ear_width,
+        "headSpan": head_span,
+        "headToShoulderRatio": head_to_shoulder_ratio,
+        "neckLengthNorm": neck_length_norm,
+        "noseX": nose_xy[0],
+        "noseY": nose_xy[1],
+        "eyeMidX": eye_mid_x,
+        "eyeMidY": eye_mid_y,
+        "shoulderMidX": sh_mid_x,
+        "shoulderMidY": sh_mid_y,
+        "eyeRollDeg": eye_roll_deg,
+        "shoulderTiltDeg": shoulder_tilt_deg,
+    }
+
+
+def build_baseline(samples: Sequence[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+    """Compute a robust median baseline from a sequence of valid feature dicts."""
+    valid = [s for s in samples if s and s.get("present")]
+    if len(valid) < 5:
+        return None
+
+    keys = (
+        "shoulderWidth",
+        "eyeWidth",
+        "headSpan",
+        "headToShoulderRatio",
+        "neckLengthNorm",
+        "noseX",
+        "noseY",
+        "eyeMidY",
+        "shoulderMidX",
+        "shoulderMidY",
+        "eyeRollDeg",
+        "shoulderTiltDeg",
+    )
+    baseline: Dict[str, float] = {}
+    for k in keys:
+        vals = [float(s[k]) for s in valid if s.get(k) is not None]
+        if not vals:
+            return None
+        baseline[k] = round(float(statistics.median(vals)), 6)
+    baseline["sampleCount"] = float(len(valid))
+    return baseline
+
+
+def smooth_features(
+    current: Dict[str, Any],
+    previous: Optional[Dict[str, Any]],
+    alpha: float = 0.28,
+) -> Dict[str, Any]:
+    """Exponential moving average across continuous numeric feature fields."""
+    if not previous:
+        return dict(current)
+
+    smoothed = dict(current)
+    numeric_keys = (
+        "shoulderWidth",
+        "eyeWidth",
+        "headSpan",
+        "headToShoulderRatio",
+        "neckLengthNorm",
+        "noseX",
+        "noseY",
+        "eyeMidX",
+        "eyeMidY",
+        "shoulderMidX",
+        "shoulderMidY",
+        "eyeRollDeg",
+        "shoulderTiltDeg",
+    )
+    inv = 1.0 - alpha
+    for k in numeric_keys:
+        if k in current and k in previous and current[k] is not None and previous[k] is not None:
+            smoothed[k] = alpha * float(current[k]) + inv * float(previous[k])
+    return smoothed
+
+
+def evaluate_posture(
+    features: Dict[str, Any],
+    baseline: Dict[str, float],
+    sensitivity: str = "balanced",
+) -> Dict[str, Any]:
+    """Compare smoothed live features against the active calibrated baseline."""
+    cfg = SENSITIVITY_THRESHOLDS.get(sensitivity, SENSITIVITY_THRESHOLDS["balanced"])
+
+    base_sh_w = max(1e-4, float(baseline["shoulderWidth"]))
+    base_ratio = max(1e-4, float(baseline["headToShoulderRatio"]))
+    base_neck = max(1e-4, float(baseline["neckLengthNorm"]))
+    base_nose_y = float(baseline["noseY"])
+    base_sh_y = float(baseline["shoulderMidY"])
+    base_eye_roll = float(baseline.get("eyeRollDeg", 0.0))
+    base_sh_tilt = float(baseline.get("shoulderTiltDeg", 0.0))
+
+    # 1. Turtle neck (forward head posture):
+    #    - Face/ear span grows relative to shoulder width (head moving toward lens)
+    #    - Vertical nose-to-shoulder distance compresses
+    forward_growth = (float(features["headToShoulderRatio"]) / base_ratio) - 1.0
+    neck_compression = (base_neck - float(features["neckLengthNorm"])) / base_neck
+
+    forward_norm = max(0.0, forward_growth) / cfg["turtle_forward"]
+    compress_norm = max(0.0, neck_compression) / cfg["turtle_compress"]
+    # Either strong chin-jutting OR combined forward+compression flags turtle neck
+    turtle_score = max(
+        0.60 * forward_norm + 0.45 * compress_norm,
+        0.92 * forward_norm,
+        0.85 * compress_norm,
+    )
+
+    # 2. Slouching (vertical sinking of head and/or shoulders)
+    nose_drop = (float(features["noseY"]) - base_nose_y) / base_sh_w
+    sh_drop = (float(features["shoulderMidY"]) - base_sh_y) / base_sh_w
+    combined_drop = 0.65 * max(0.0, nose_drop) + 0.35 * max(0.0, sh_drop)
+    slouch_score = combined_drop / cfg["slouch_drop"]
+
+    # 3. Head tilt & uneven shoulders
+    head_roll_delta = abs(float(features["eyeRollDeg"]) - base_eye_roll)
+    shoulder_tilt_delta = abs(float(features["shoulderTiltDeg"]) - base_sh_tilt)
+    tilt_deg = max(head_roll_delta, shoulder_tilt_delta)
+    tilt_score = tilt_deg / cfg["tilt_deg"]
+
+    # 4. Screen proximity (whole upper body leaning too close to screen)
+    proximity_growth = (float(features["shoulderWidth"]) / base_sh_w) - 1.0
+    proximity_score = max(0.0, proximity_growth) / cfg["proximity_growth"]
+
+    scores = {
+        "turtleNeck": turtle_score,
+        "slouch": slouch_score,
+        "tilt": tilt_score,
+        "proximity": proximity_score,
+    }
+
+    issues = [name for name, sc in scores.items() if sc >= 1.0]
+    issues.sort(key=lambda name: scores[name], reverse=True)
+    primary_issue = issues[0] if issues else "none"
+    severity = max(scores.values()) if scores else 0.0
+
+    # Human-friendly coaching values
+    turtle_pct = max(0.0, max(forward_growth, neck_compression) * 100.0)
+    slouch_pct = max(0.0, combined_drop * 100.0)
+    proximity_pct = max(0.0, proximity_growth * 100.0)
+
+    return {
+        "isBad": len(issues) > 0,
+        "primaryIssue": primary_issue,
+        "issues": issues,
+        "severity": round(min(2.5, severity), 3),
+        "meters": {
+            "turtleNeck": {
+                "score": round(min(2.0, turtle_score), 3),
+                "value": round(turtle_pct, 1),
+                "unit": "%",
+            },
+            "slouch": {
+                "score": round(min(2.0, slouch_score), 3),
+                "value": round(slouch_pct, 1),
+                "unit": "%",
+            },
+            "tilt": {
+                "score": round(min(2.0, tilt_score), 3),
+                "value": round(tilt_deg, 1),
+                "unit": "deg",
+            },
+            "proximity": {
+                "score": round(min(2.0, proximity_score), 3),
+                "value": round(proximity_pct, 1),
+                "unit": "%",
+            },
+        },
+    }
+
+
+def suggest_posture_mode(
+    features: Dict[str, Any],
+    baselines: Dict[str, Dict[str, float]],
+    current_mode: str,
+) -> str:
+    """Suggest 'seated' or 'standing' when both baselines exist and geometry
+    unambiguously matches the other baseline (used for sit-stand desk detection).
+    """
+    seated = baselines.get("seated")
+    standing = baselines.get("standing")
+    if not seated or not standing:
+        return current_mode
+
+    def _dist_to(base: Dict[str, float]) -> float:
+        dy = abs(float(features["shoulderMidY"]) - float(base["shoulderMidY"]))
+        dw = abs(float(features["shoulderWidth"]) - float(base["shoulderWidth"]))
+        dny = abs(float(features["noseY"]) - float(base["noseY"]))
+        return 1.2 * dy + 0.8 * dny + 1.0 * dw
+
+    d_seated = _dist_to(seated)
+    d_standing = _dist_to(standing)
+    sep = abs(float(seated["shoulderMidY"]) - float(standing["shoulderMidY"])) + abs(
+        float(seated["shoulderWidth"]) - float(standing["shoulderWidth"])
+    )
+    if sep < 0.04:
+        return current_mode
+
+    # Require a clear margin before suggesting a switch to avoid oscillation
+    if current_mode == "seated" and d_standing < d_seated * 0.62:
+        return "standing"
+    if current_mode == "standing" and d_seated < d_standing * 0.62:
+        return "seated"
+    return current_mode
