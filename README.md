@@ -1,5 +1,7 @@
 # better.posture
 
+![better.posture screen-edge glow and panel](preview.png)
+
 A local, privacy-first **Omarchy shell plugin** that watches your posture and turtle neck (forward head posture) via your webcam at low FPS, cues you gently with a non-blocking **amber → red screen-edge glow**, and guides healthy sitting and ergonomic break habits.
 
 ## Features
