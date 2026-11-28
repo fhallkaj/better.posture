@@ -369,69 +369,91 @@ Panel {
               }
             }
 
-            // 2b. Status Hero Header
-            RowLayout {
+            // 2b. Status Hero Header (tinted card when warning/alert is active)
+            Rectangle {
               width: parent.width
-              spacing: Style.space(10)
+              height: heroRow.implicitHeight + Style.space(16)
+              radius: Math.min(Style.space(8), Style.cornerRadius)
+              color: root.effectiveStatus === "red"
+                ? Util.alpha("#FF3B30", 0.16)
+                : (root.effectiveStatus === "amber" || root.effectiveStatus === "grace"
+                  ? Util.alpha("#FF9F1C", 0.14)
+                  : root.surfaceFill)
+              border.width: 1
+              border.color: root.effectiveStatus === "red"
+                ? Util.alpha("#FF3B30", 0.45)
+                : (root.effectiveStatus === "amber" || root.effectiveStatus === "grace"
+                  ? Util.alpha("#FF9F1C", 0.40)
+                  : Util.alpha(root.foreground, 0.08))
 
-              Column {
-                Layout.fillWidth: true
-                spacing: Style.space(2)
+              RowLayout {
+                id: heroRow
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.margins: Style.space(10)
+                spacing: Style.space(10)
 
-                Row {
-                  spacing: Style.space(8)
+                Column {
+                  Layout.fillWidth: true
+                  spacing: Style.space(2)
 
-                  Rectangle {
-                    width: Style.space(10)
-                    height: Style.space(10)
-                    radius: width / 2
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: root.statusColor
+                  Row {
+                    spacing: Style.space(8)
+
+                    Rectangle {
+                      width: Style.space(10)
+                      height: Style.space(10)
+                      radius: width / 2
+                      anchors.verticalCenter: parent.verticalCenter
+                      color: root.statusColor
+                    }
+
+                    PlainText {
+                      text: root.statusLabel(root.effectiveStatus)
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.bold: true
+                      font.pixelSize: Style.font.title
+                    }
                   }
 
                   PlainText {
-                    text: root.statusLabel(root.effectiveStatus)
-                    color: root.foreground
+                    text: root.effectiveStatus === "amber" || root.effectiveStatus === "red" || root.effectiveStatus === "grace"
+                      ? root.issueLabel(root.primaryIssue)
+                      : (root.svc && root.svc.workerDetail !== "" && (root.effectiveStatus === "cameraBusy" || root.effectiveStatus === "error")
+                        ? root.svc.workerDetail
+                        : (root.postureMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")))
+                    color: root.effectiveStatus === "red" ? "#FF6B6B"
+                      : (root.effectiveStatus === "amber" || root.effectiveStatus === "grace" ? "#FF9F1C" : root.dim)
                     font.family: root.fontFamily
-                    font.bold: true
-                    font.pixelSize: Style.font.title
+                    font.bold: root.effectiveStatus === "amber" || root.effectiveStatus === "red"
+                    font.pixelSize: Style.font.bodySmall
+                    elide: Text.ElideRight
+                    width: parent.width
                   }
                 }
 
-                PlainText {
-                  text: root.effectiveStatus === "amber" || root.effectiveStatus === "red" || root.effectiveStatus === "grace"
-                    ? root.issueLabel(root.primaryIssue)
-                    : (root.svc && root.svc.workerDetail !== "" && (root.effectiveStatus === "cameraBusy" || root.effectiveStatus === "error")
-                      ? root.svc.workerDetail
-                      : (root.postureMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")))
-                  color: root.effectiveStatus === "red" ? "#FF6B6B"
-                    : (root.effectiveStatus === "amber" ? "#FF9F1C" : root.dim)
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
-                  elide: Text.ElideRight
-                  width: parent.width
-                }
-              }
+                // Today's good posture percentage badge
+                Column {
+                  spacing: Style.space(1)
 
-              // Today's good posture percentage badge
-              Column {
-                spacing: Style.space(1)
+                  PlainText {
+                    anchors.right: parent.right
+                    text: strings.t("stats.percent").arg(Commons.I18n.formatNumber(contentColumn.today.goodPercent))
+                    color: Commons.Color.accent
+                    font.family: root.fontFamily
+                    font.bold: true
+                    font.pixelSize: Style.font.title + 4
+                  }
 
-                PlainText {
-                  anchors.right: parent.right
-                  text: strings.t("stats.percent").arg(Commons.I18n.formatNumber(contentColumn.today.goodPercent))
-                  color: Commons.Color.accent
-                  font.family: root.fontFamily
-                  font.bold: true
-                  font.pixelSize: Style.font.title + 4
-                }
-
-                PlainText {
-                  anchors.right: parent.right
-                  text: strings.t("stats.goodPosture")
-                  color: root.dim
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  PlainText {
+                    anchors.right: parent.right
+                    text: strings.t("stats.goodPosture")
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
                 }
               }
             }
@@ -1059,9 +1081,10 @@ Panel {
 
                 // Sound chime toggle
                 Rectangle {
+                  id: soundBtn
                   readonly property bool soundOn: !root.svc || root.svc.settings.soundCues !== false
-                  width: sndLbl.implicitWidth + Style.space(14)
-                  height: Style.space(22)
+                  Layout.preferredWidth: sndLbl.implicitWidth + Style.space(14)
+                  Layout.preferredHeight: Style.space(22)
                   radius: Math.min(Style.space(4), Style.cornerRadius)
                   color: soundOn ? Util.alpha(Commons.Color.accent, 0.24) : root.surfaceFill
                   border.width: soundOn ? 1 : 0
@@ -1070,8 +1093,8 @@ Panel {
                   PlainText {
                     id: sndLbl
                     anchors.centerIn: parent
-                    text: (soundOn ? "󰕾 " : "󰖁 ") + (soundOn ? strings.t("action.soundOn") : strings.t("action.soundOff"))
-                    color: soundOn ? root.foreground : root.dim
+                    text: (soundBtn.soundOn ? "󰕾 " : "󰖁 ") + (soundBtn.soundOn ? strings.t("action.soundOn") : strings.t("action.soundOff"))
+                    color: soundBtn.soundOn ? root.foreground : root.dim
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                   }
@@ -1079,7 +1102,7 @@ Panel {
                   MouseArea {
                     anchors.fill: parent
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: if (root.svc) root.svc.updateSetting("soundCues", !soundOn)
+                    onClicked: if (root.svc) root.svc.updateSetting("soundCues", !soundBtn.soundOn)
                   }
                 }
               }
