@@ -31,7 +31,7 @@ A local, privacy-first **Omarchy shell plugin** that watches your posture and tu
    ```
 2. Add and enable the plugin:
    ```bash
-   omarchy plugin add https://github.com/fatjoni/better.posture.git --enable
+   omarchy plugin add https://github.com/fhallkaj/better.posture.git --enable
    ```
 3. Click the **Posture** icon in your bar and run the 3-second **Calibrate** flow (and optionally calibrate a **Standing** baseline too).
 
