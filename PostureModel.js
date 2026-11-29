@@ -14,6 +14,7 @@ function defaultSettings() {
     edgeThickness: 56,
     distanceUnit: "m",
     soundCues: true,
+    recalibrateOnWake: true,
     showBarTimer: true,
     suppressFullscreen: true,
     suppressRecording: true,
@@ -44,6 +45,7 @@ function mergeSettings(raw) {
   base.edgeThickness = Math.max(20, Math.min(120, Math.round(Number(base.edgeThickness) || 56)))
   base.distanceUnit = String(base.distanceUnit) === "ft" ? "ft" : "m"
   base.soundCues = base.soundCues !== false
+  base.recalibrateOnWake = base.recalibrateOnWake !== false
   base.sittingLimitMinutes = Math.max(15, Math.min(120, Math.round(Number(base.sittingLimitMinutes) || 45)))
   base.breakDurationMinutes = Math.max(1, Math.min(20, Math.round(Number(base.breakDurationMinutes) || 5)))
   base.eyeRuleMinutes = Math.max(10, Math.min(60, Math.round(Number(base.eyeRuleMinutes) || 20)))

@@ -68,6 +68,8 @@ Item {
   property string previewFrameUrl: ""
   property string calibrationNotice: ""
   property bool calibrationNoticeError: false
+  property bool pendingWakePrompt: true
+  property double lockedSinceMs: 0
   signal calibrationRequested(string mode)
 
   // Live metrics & state snapshot (reactive properties for Panel.qml)
@@ -296,7 +298,35 @@ Item {
     calibrationSamples = 0
     calibrationNotice = ""
     calibrationNoticeError = false
-    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 3.0 })
+    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 3.0, preview: true })
+  }
+
+  function quickCalibrate(modeName) {
+    var m = modeName === "standing" ? "standing" : "seated"
+    calibrationMode = m
+    calibrationRunning = true
+    calibrationRemainingSec = 2.0
+    calibrationSamples = 0
+    calibrationNotice = ""
+    calibrationNoticeError = false
+    if (manualPaused || isSnoozed) {
+      manualPaused = false
+      snoozeUntilMs = 0
+      sendWorkerConfig()
+    }
+    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 2.0, preview: false })
+  }
+
+  function maybeShowWakePrompt() {
+    if (!pendingWakePrompt) return
+    if (!settings.recalibrateOnWake) {
+      pendingWakePrompt = false
+      return
+    }
+    if (!hasActiveBaseline || shouldPauseCamera || overlaySuppressed || calibrationOpen || wakeOverlay.opened) return
+    if (!userPresent || workerStatus !== "running") return
+    pendingWakePrompt = false
+    wakeOverlay.showPrompt()
   }
 
   function retryWorker() {
@@ -435,6 +465,7 @@ Item {
         calibrationNoticeError = false
         var modeLabel = savedMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")
         calibrationNotice = strings.t("calibrate.saved").arg(modeLabel)
+        if (wakeOverlay.opened) wakeOverlay.showResult(true, calibrationNotice)
         sendWorkerConfig()
         syncSnapshot()
       }
@@ -445,6 +476,7 @@ Item {
       calibrationRunning = false
       calibrationNoticeError = true
       calibrationNotice = Model.sanitizeText(msg.reason || "Calibration failed", 140)
+      if (wakeOverlay.opened) wakeOverlay.showResult(false, calibrationNotice)
       return
     }
 
@@ -476,6 +508,18 @@ Item {
         }
       }
       syncSnapshot()
+    }
+  }
+
+  onIsLockedChanged: {
+    if (isLocked) {
+      lockedSinceMs = Date.now()
+    } else if (lockedSinceMs > 0) {
+      // Prompt for quick recalibration if locked for >= 5 minutes (likely moved desk/lid)
+      if ((Date.now() - lockedSinceMs) >= 5 * 60 * 1000) {
+        pendingWakePrompt = true
+      }
+      lockedSinceMs = 0
     }
   }
 
@@ -535,9 +579,13 @@ Item {
       var events = Model.tickErgonomics(root._state, root.settings, active, now, userAway)
       for (var i = 0; i < events.length; i++) {
         if (events[i].type === "pill") root.triggerPill(events[i])
-        else if (events[i].type === "break_completed") root.saveStats()
+        else if (events[i].type === "break_completed") {
+          root.saveStats()
+          if (events[i].source === "suspend") root.pendingWakePrompt = true
+        }
       }
       root.syncSnapshot()
+      root.maybeShowWakePrompt()
     }
   }
 
@@ -712,6 +760,11 @@ Item {
     }
   }
 
+  WakeRecalibrateOverlay {
+    id: wakeOverlay
+    service: root
+  }
+
   // ------------------------------------------------------- CLI / Hyprland IPC
 
   ShellIpc {
@@ -769,6 +822,18 @@ Item {
     function stretch(): string {
       root.triggerPill({ type: "pill", kind: "stretch", durationSec: 30 })
       return "stretching:30s"
+    }
+
+    function quickCalibrate(modeName: string): string {
+      var m = modeName === "standing" ? "standing" : root.postureMode
+      wakeOverlay.showPrompt()
+      wakeOverlay.startQuickCapture()
+      return "quickCalibrating:" + m
+    }
+
+    function testWakePrompt(): string {
+      wakeOverlay.showPrompt()
+      return "ok"
     }
 
     function testEye(): string {

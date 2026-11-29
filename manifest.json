@@ -38,6 +38,7 @@
       "edgeThickness": 56,
       "distanceUnit": "m",
       "soundCues": true,
+      "recalibrateOnWake": true,
       "showBarTimer": true,
       "suppressFullscreen": true,
       "suppressRecording": true,
@@ -115,6 +116,12 @@
         "key": "soundCues",
         "type": "boolean",
         "label": "Soft sound cues on break start and completion",
+        "defaultValue": true
+      },
+      {
+        "key": "recalibrateOnWake",
+        "type": "boolean",
+        "label": "Show quick recalibrate prompt on boot or wake from sleep",
         "defaultValue": true
       },
       {

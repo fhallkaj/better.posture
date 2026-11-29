@@ -225,6 +225,7 @@ class PostureWorker:
         self.baselines: Dict[str, Dict[str, float]] = {}
 
         self.preview_enabled = False
+        self.fast_capture = False
         self.calibrating_mode: Optional[str] = None
         self.calibration_samples: List[Dict[str, Any]] = []
         self.calibration_deadline: float = 0.0
@@ -318,13 +319,19 @@ class PostureWorker:
             self.calibrating_mode = target_mode
             self.calibration_samples = []
             self.calibration_deadline = time.monotonic() + duration
-            self.preview_enabled = True
+            # Support headless quick-calibration (preview=False) as well as interactive preview
+            if "preview" in msg:
+                self.preview_enabled = bool(msg["preview"])
+            else:
+                self.preview_enabled = True
+            self.fast_capture = True
             emit({"type": "calibration_started", "mode": target_mode, "durationSec": duration})
             return
 
         if cmd == "cancel_calibration":
             self.calibrating_mode = None
             self.calibration_samples = []
+            self.fast_capture = False
             return
 
         if cmd == "list_cameras":
@@ -380,6 +387,7 @@ class PostureWorker:
         baseline = metrics.build_baseline(self.calibration_samples)
         self.calibrating_mode = None
         self.calibration_samples = []
+        self.fast_capture = False
 
         if not baseline:
             emit(
@@ -516,7 +524,7 @@ class PostureWorker:
 
             emit(payload)
 
-            target_period = 0.12 if self.preview_enabled else 0.90
+            target_period = 0.12 if (self.preview_enabled or self.fast_capture) else 0.90
             elapsed = time.monotonic() - loop_start
             sleep_s = max(0.02, target_period - elapsed)
             time.sleep(sleep_s)
