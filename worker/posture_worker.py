@@ -35,8 +35,25 @@ DEFAULT_MODEL_PATH = os.path.normpath(
 )
 
 
+def _windows_tick_seconds() -> Optional[float]:
+    """GetTickCount64 (ms since boot, includes time spent asleep) in seconds."""
+    try:
+        import ctypes
+
+        fn = ctypes.windll.kernel32.GetTickCount64
+        fn.restype = ctypes.c_ulonglong
+        return fn() / 1000.0
+    except Exception:
+        return None
+
+
 def boottime() -> float:
     """Monotonic seconds that keep advancing while the system is suspended."""
+    if sys.platform == "win32":
+        ticks = _windows_tick_seconds()
+        if ticks is not None:
+            return ticks
+        return time.monotonic()
     try:
         return time.clock_gettime(time.CLOCK_BOOTTIME)
     except (AttributeError, OSError):
@@ -94,6 +111,10 @@ class _Emitter:
                 self._write_line(line)
             except BrokenPipeError:
                 os._exit(0)
+            except OSError as exc:
+                # Windows reports a closed pipe as EINVAL rather than EPIPE.
+                if sys.platform == "win32" and exc.errno == 22:
+                    os._exit(0)
             except Exception:
                 pass
             finally:
@@ -118,20 +139,22 @@ def emit(payload: Dict[str, Any]) -> None:
     _emitter.put(payload)
 
 
+# Package names to install, per platform: Arch packages on Linux, pip elsewhere.
+_DEP_PACKAGES = {
+    "cv2": ("python-opencv", "opencv-python-headless"),
+    "onnxruntime": ("python-onnxruntime-cpu", "onnxruntime"),
+    "numpy": ("python-numpy", "numpy"),
+}
+
+
 def check_dependencies() -> Tuple[bool, List[str]]:
     missing: List[str] = []
-    try:
-        import cv2  # noqa: F401
-    except Exception:
-        missing.append("python-opencv")
-    try:
-        import onnxruntime  # noqa: F401
-    except Exception:
-        missing.append("python-onnxruntime-cpu")
-    try:
-        import numpy  # noqa: F401
-    except Exception:
-        missing.append("python-numpy")
+    pick = 0 if sys.platform.startswith("linux") else 1
+    for module, names in _DEP_PACKAGES.items():
+        try:
+            __import__(module)
+        except Exception:
+            missing.append(names[pick])
     return len(missing) == 0, missing
 
 
@@ -637,7 +660,7 @@ class PostureWorker:
 
             # Watchdog covers the whole open + setup, until ownership moves to self.cap.
             def _open_and_setup():
-                c = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+                c = camera.open_capture(dev)
                 if not c.isOpened():
                     c.release()
                     return None
@@ -666,7 +689,7 @@ class PostureWorker:
         now = time.monotonic()
         if now - self.last_busy_check >= 3.0:
             self.last_busy_check = now
-            holder = camera.other_process_using_device(dev)
+            holder = camera.other_process_using_device(dev, self_holds=True)
             if holder:
                 self._release_camera()
                 self._emit_status("camera_busy", holder)
@@ -861,7 +884,19 @@ class PostureWorker:
         self._watchdog_stop = True
 
 
+def _configure_stdio() -> None:
+    """NDJSON must be UTF-8 with bare \n line endings on every platform."""
+    if sys.platform != "win32":
+        return
+    for stream, kw in ((sys.stdout, {"newline": "\n"}), (sys.stdin, {})):
+        try:
+            stream.reconfigure(encoding="utf-8", **kw)
+        except (AttributeError, ValueError):
+            pass
+
+
 def main() -> None:
+    _configure_stdio()
     if "--check-deps" in sys.argv:
         ok, missing = check_dependencies()
         emit({"ok": ok, "missing": missing})

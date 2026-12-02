@@ -1,5 +1,6 @@
 import os
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -344,6 +345,45 @@ class WorkerCaptureGateTests(unittest.TestCase):
         self.configure(paused=True)
         self.assertIsNone(self.w.calibrating_mode)
         self.assertEqual(len(self.failures()), 1)
+
+
+
+class WorkerCameraOpenTests(unittest.TestCase):
+    """The real _ensure_camera open path, with the backend faked."""
+
+    def setUp(self):
+        # No native OpenCV needed: _ensure_camera only uses capture constants.
+        fake_cv2 = types.SimpleNamespace(
+            CAP_PROP_FRAME_WIDTH=3, CAP_PROP_FRAME_HEIGHT=4, CAP_PROP_FPS=5, CAP_PROP_BUFFERSIZE=38
+        )
+        patcher = mock.patch.dict(sys.modules, {"cv2": fake_cv2})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_successful_open_configures_capture_and_reports_running(self):
+        emitted = []
+        cap = mock.Mock()
+        cap.isOpened.return_value = True
+        w = posture_worker.PostureWorker(model_path="unused.onnx")
+        with mock.patch.object(posture_worker, "emit", side_effect=emitted.append), \
+             mock.patch.object(posture_worker.camera, "resolve_camera_device", return_value="cam0"), \
+             mock.patch.object(posture_worker.camera, "other_process_using_device", return_value=None), \
+             mock.patch.object(posture_worker.camera, "open_capture", return_value=cap) as opener, \
+             mock.patch.object(w, "capture_permitted", return_value=True):
+            self.assertTrue(w._ensure_camera())
+        opener.assert_called_once_with("cam0")
+        self.assertIs(w.cap, cap)
+        self.assertTrue(cap.set.called)
+        self.assertIn({"type": "status", "status": "running", "device": "cam0"}, emitted)
+
+    def test_periodic_busy_check_tells_backend_we_hold_the_camera(self):
+        w = posture_worker.PostureWorker(model_path="unused.onnx")
+        w.cap = mock.Mock()
+        with mock.patch.object(posture_worker, "emit"), \
+             mock.patch.object(posture_worker.camera, "resolve_camera_device", return_value="cam0"), \
+             mock.patch.object(posture_worker.camera, "other_process_using_device", return_value=None) as busy:
+            self.assertTrue(w._ensure_camera())
+        busy.assert_called_once_with("cam0", self_holds=True)
 
 
 if __name__ == "__main__":
