@@ -242,8 +242,116 @@ Column {
     }
   }
 
+  // Baseline quality review: shown instead of the capture button when the
+  // capture looks like bad posture. Retake (default) or keep anyway.
+  Rectangle {
+    readonly property var warnings: root.service ? root.service.pendingBaselineWarnings : []
+    visible: !!root.service && !!root.service.pendingBaseline
+    width: parent.width
+    height: reviewCol.implicitHeight + Style.space(16)
+    radius: Math.min(Style.space(6), Style.cornerRadius)
+    color: Util.alpha("#FF9F1C", 0.14)
+    border.width: 1
+    border.color: Util.alpha("#FF9F1C", 0.45)
+
+    Column {
+      id: reviewCol
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: Style.space(8)
+      spacing: Style.space(6)
+
+      PlainText {
+        width: parent.width
+        text: tr.t("baseline.review.title")
+        color: "#FF9F1C"
+        font.family: root.fontFamily
+        font.bold: true
+        font.pixelSize: Style.font.body
+        wrapMode: Text.WordWrap
+      }
+
+      Repeater {
+        model: parent.parent.warnings
+        delegate: PlainText {
+          required property var modelData
+          width: reviewCol.width
+          text: "• " + modelData
+          color: root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.bodySmall
+          wrapMode: Text.WordWrap
+        }
+      }
+
+      PlainText {
+        width: parent.width
+        text: tr.t("baseline.review.body")
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        wrapMode: Text.WordWrap
+      }
+
+      Row {
+        spacing: Style.space(8)
+
+        Rectangle {
+          width: retakeLbl.implicitWidth + Style.space(18)
+          height: Style.space(30)
+          radius: Math.min(Style.space(6), Style.cornerRadius)
+          color: retakeMouse.containsMouse ? Qt.lighter(Commons.Color.accent, 1.08) : Commons.Color.accent
+
+          PlainText {
+            id: retakeLbl
+            anchors.centerIn: parent
+            text: tr.t("baseline.review.retake")
+            color: Commons.Color.background
+            font.family: root.fontFamily
+            font.bold: true
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          MouseArea {
+            id: retakeMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: if (root.service) root.service.retakePendingBaseline()
+          }
+        }
+
+        Rectangle {
+          width: keepLbl.implicitWidth + Style.space(18)
+          height: Style.space(30)
+          radius: Math.min(Style.space(6), Style.cornerRadius)
+          color: keepMouse.containsMouse ? Util.alpha(root.foreground, 0.14) : Util.alpha(root.foreground, 0.08)
+
+          PlainText {
+            id: keepLbl
+            anchors.centerIn: parent
+            text: tr.t("baseline.review.keep")
+            color: root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          MouseArea {
+            id: keepMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: if (root.service) root.service.keepPendingBaseline()
+          }
+        }
+      }
+    }
+  }
+
   // Start 3s capture button
   Rectangle {
+    visible: !root.service || !root.service.pendingBaseline
     width: parent.width
     height: Style.space(36)
     radius: Math.min(Style.space(6), Style.cornerRadius)
@@ -255,7 +363,9 @@ Column {
       anchors.centerIn: parent
       text: root.running
         ? tr.t("calibrate.capturing")
-        : tr.t("action.startCountdown")
+        : (root.service && root.service.calibrationAutoReady && root.framingOk
+          ? tr.t("calibrate.autoHold")
+          : tr.t("action.startCountdown"))
       color: Commons.Color.background
       font.family: root.fontFamily
       font.bold: true

@@ -50,6 +50,18 @@ Item {
   property var availableCameras: []
   property var baselines: ({})
 
+  // Worker restart policy: capped exponential backoff, then a terminal
+  // "workerStopped" state until the user explicitly retries.
+  readonly property int workerMaxFailures: 6
+  readonly property int workerBackoffBaseMs: 2000
+  readonly property int workerBackoffMaxMs: 60000
+  readonly property int workerStableMs: 120000
+  property int workerFailureCount: 0
+  property bool workerGaveUp: false
+  property bool _workerStopRequested: false
+  property string _workerLastError: ""
+  property bool workerReady: false   // true between the worker's "ready" and its exit
+
   // Manual / context pause controls
   property bool manualPaused: false
   property double snoozeUntilMs: 0
@@ -57,6 +69,16 @@ Item {
   property bool isUserIdle: false
   property bool isFullscreen: false
   property bool isRecording: false
+
+  // Context probe health. Fails closed: until a probe has succeeded recently,
+  // the camera is paused, so a hung/failed probe can never leave capture
+  // running while the screen is locked.
+  readonly property int contextProbeDeadlineMs: 10000
+  readonly property int contextStaleMs: 12000
+  readonly property int contextMaxResultAgeMs: 3000
+  property bool contextHealthy: false
+  property double lastContextOkMs: 0
+  property bool _contextProbeGotResult: false
 
   // Calibration & live preview bridge
   property bool calibrationOpen: false
@@ -68,6 +90,27 @@ Item {
   property string previewFrameUrl: ""
   property string calibrationNotice: ""
   property bool calibrationNoticeError: false
+  // Hands-free calibration: capture starts once framing has been good for a
+  // moment, and the view closes itself after a successful save.
+  readonly property int calibrationAutoHoldMs: 1500
+  readonly property int calibrationAutoMaxAttempts: 3
+  property double _framingGoodSinceMs: 0
+  property double _lastAutoFrameMs: 0
+  property bool _autoCloseAfterPersist: false
+  property bool _baselineSavePending: false
+  property var pendingBaseline: null          // { mode, baseline } awaiting review
+  property var pendingBaselineWarnings: []    // localized warning lines
+  property string _wakeSuccessPending: ""
+  // A gap longer than this between preview frames (lock, busy camera,
+  // restart) breaks the hold; only continuously observed framing counts.
+  readonly property int calibrationAutoMaxGapMs: 1000
+  property int _autoCalAttempts: 0
+  readonly property bool calibrationAutoArmed: calibrationOpen && !calibrationRunning
+    && _autoCalAttempts < calibrationAutoMaxAttempts
+  // Same eligibility drives the hold logic and the button label.
+  readonly property bool calibrationAutoReady: calibrationAutoArmed
+    && !_autoCloseAfterPersist && !baselineWriter.running && !pendingBaseline
+    && !calibrationAutoCloseTimer.running && !autoCalCooldownTimer.running
   property bool pendingWakePrompt: true
   property double lockedSinceMs: 0
   signal calibrationRequested(string mode)
@@ -110,6 +153,10 @@ Item {
     || isSnoozed
     || isLocked
     || isUserIdle
+    || !contextHealthy
+
+  // Hard camera gate enforced by the worker; preview/calibration cannot override it.
+  readonly property bool captureAllowed: !isLocked && contextHealthy
 
   readonly property bool overlaySuppressed: shouldPauseCamera
     || workerStatus === "camera_busy"
@@ -121,10 +168,12 @@ Item {
   // Effective user-facing status key
   readonly property string effectiveStatus: {
     if (depsMissing) return "missingDeps"
+    if (workerGaveUp) return "workerStopped"
     if (manualPaused || !settings.enabled) return "paused"
     if (isSnoozed) return "snoozed"
     if (isLocked) return "locked"
     if (isUserIdle) return "idle"
+    if (!contextHealthy) return "contextUnknown"
     if (workerStatus === "camera_busy") return "cameraBusy"
     if (workerStatus === "error") return "error"
     if (!hasActiveBaseline) return "uncalibrated"
@@ -269,6 +318,11 @@ Item {
     calibrationMode = modeName === "standing" ? "standing" : "seated"
     calibrationNotice = ""
     calibrationNoticeError = false
+    _framingGoodSinceMs = 0
+    _lastAutoFrameMs = 0
+    _autoCalAttempts = 0
+    startAutoCooldown(1000)   // let the preview settle first
+    calibrationAutoCloseTimer.stop()
     calibrationOpen = true
     if (manualPaused || isSnoozed) {
       manualPaused = false
@@ -280,6 +334,10 @@ Item {
   }
 
   function closeCalibration() {
+    calibrationAutoCloseTimer.stop()
+    pendingBaseline = null          // closing discards an unreviewed capture
+    pendingBaselineWarnings = []
+    _autoCloseAfterPersist = false
     if (calibrationRunning) {
       sendWorkerCommand({ cmd: "cancel_calibration" })
     }
@@ -287,10 +345,107 @@ Item {
     calibrationOpen = false
     previewFrameUrl = ""
     sendWorkerCommand({ cmd: "set_preview", enabled: false })
+    // Re-apply the real soft pause, which was masked while calibration was open.
+    sendWorkerConfig()
     refreshGlow()
   }
 
+  // ---- calibration commit / quality review
+
+  function commitBaseline(savedMode, baseline) {
+    var nextBases = {}
+    for (var k in baselines) nextBases[k] = baselines[k]
+    nextBases[savedMode] = baseline
+    baselines = nextBases
+    saveBaselines()
+    _state.mode = savedMode
+    _state.postureStage = "good"
+    _state.badDurationSec = 0
+    calibrationNoticeError = false
+    var modeLabel = savedMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")
+    calibrationNotice = strings.t("calibrate.saved").arg(modeLabel)
+    // Wake overlay success is reported only once the write succeeds.
+    _wakeSuccessPending = wakeOverlay.opened ? calibrationNotice : ""
+    // Auto-close only once the baseline is actually on disk (baselineWriter).
+    _autoCloseAfterPersist = calibrationOpen
+    sendWorkerConfig()
+    syncSnapshot()
+  }
+
+  function baselineWarningText(w) {
+    var code = String(w && w.code || "")
+    var v = Number(w && w.value)
+    var key = "baseline.warn." + code
+    var txt = strings.t(key)
+    if (txt === key || txt === "") return ""
+    return txt.indexOf("%1") >= 0 ? txt.arg(Commons.I18n.formatNumber(isFinite(v) ? v : 0)) : txt
+  }
+
+  // A capture that looks like bad posture is held for review instead of being
+  // committed: the user chooses Retake or Keep anyway.
+  function holdBaselineForReview(savedMode, baseline, warnings) {
+    var texts = []
+    for (var i = 0; i < warnings.length; i++) {
+      var t = baselineWarningText(warnings[i])
+      if (t !== "") texts.push(t)
+    }
+    // Unknown warning codes still require confirmation (never auto-commit).
+    if (texts.length === 0) {
+      var generic = strings.t("baseline.warn.generic")
+      texts.push(generic && generic !== "baseline.warn.generic" ? generic : "Posture looked off during capture")
+    }
+    // Revert the worker to the committed baselines while the user decides.
+    sendWorkerConfig()
+    if (!calibrationOpen) {
+      // Headless (wake) capture: never commit a questionable baseline silently.
+      var msg = texts[0] + " — " + strings.t("baseline.review.openCalibrate")
+      if (wakeOverlay.opened) wakeOverlay.showResult(false, msg)
+      return
+    }
+    pendingBaseline = { mode: savedMode, baseline: baseline }
+    pendingBaselineWarnings = texts
+    calibrationNotice = ""
+    calibrationNoticeError = false
+  }
+
+  function keepPendingBaseline() {
+    if (!pendingBaseline) return
+    var p = pendingBaseline
+    pendingBaseline = null
+    pendingBaselineWarnings = []
+    commitBaseline(p.mode, p.baseline)
+  }
+
+  function retakePendingBaseline() {
+    pendingBaseline = null
+    pendingBaselineWarnings = []
+    calibrationNotice = ""
+    calibrationNoticeError = false
+    _framingGoodSinceMs = 0
+    _autoCalAttempts = 0
+    startAutoCooldown(1500)   // time to sit up before the next automatic capture
+  }
+
+  // Refuse to start a capture that cannot run, instead of waiting forever.
+  function calibrationBlockedReason() {
+    if (workerGaveUp || !workerProcess.running) return "Detector is not running — press Retry first"
+    if (!workerReady) return "Detector is starting — try again in a moment"
+    if (!captureAllowed) return "Camera is paused (screen locked or context unavailable)"
+    return ""
+  }
+
+  function rejectCalibration(reason) {
+    calibrationRunning = false
+    calibrationNoticeError = true
+    calibrationNotice = reason
+    if (wakeOverlay.opened) wakeOverlay.showResult(false, reason)
+  }
+
   function startCalibrationCapture(modeName) {
+    pendingBaseline = null
+    pendingBaselineWarnings = []
+    var blocked = calibrationBlockedReason()
+    if (blocked !== "") { rejectCalibration(blocked); return }
     var m = modeName === "standing" ? "standing" : "seated"
     calibrationMode = m
     calibrationRunning = true
@@ -301,20 +456,58 @@ Item {
     sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 3.0, preview: true })
   }
 
+  // Headless capture has no preview override, so a pause that quick
+  // calibration won't lift (disabled, idle, ...) would leave it waiting
+  // forever. Checked before touching manual pause / snooze.
+  function quickCalibrateBlockedReason() {
+    var blocked = calibrationBlockedReason()
+    if (blocked !== "") return blocked
+    if (!settings.enabled || depsMissing || isUserIdle) return "Monitoring is paused — resume it first"
+    return ""
+  }
+
+  // Returns "" when a capture was started, otherwise the rejection reason.
   function quickCalibrate(modeName) {
+    var blocked = quickCalibrateBlockedReason()
+    if (blocked !== "") { rejectCalibration(blocked); return blocked }
     var m = modeName === "standing" ? "standing" : "seated"
+    if (manualPaused || isSnoozed) {
+      manualPaused = false
+      snoozeUntilMs = 0
+      sendWorkerConfig()
+    }
     calibrationMode = m
     calibrationRunning = true
     calibrationRemainingSec = 2.0
     calibrationSamples = 0
     calibrationNotice = ""
     calibrationNoticeError = false
-    if (manualPaused || isSnoozed) {
-      manualPaused = false
-      snoozeUntilMs = 0
-      sendWorkerConfig()
-    }
     sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 2.0, preview: false })
+    return ""
+  }
+
+  function maybeAutoStartCalibration(now) {
+    var gap = _lastAutoFrameMs > 0 ? now - _lastAutoFrameMs : 0
+    _lastAutoFrameMs = now
+    if (gap > calibrationAutoMaxGapMs) _framingGoodSinceMs = 0
+    // Don't re-arm while the last capture is still being written to disk.
+    if (!calibrationAutoReady) {
+      _framingGoodSinceMs = 0
+      return
+    }
+    if (!framingOk) {
+      _framingGoodSinceMs = 0
+      return
+    }
+    if (_framingGoodSinceMs === 0) {
+      _framingGoodSinceMs = now
+      return
+    }
+    if (now - _framingGoodSinceMs >= calibrationAutoHoldMs) {
+      _framingGoodSinceMs = 0
+      _autoCalAttempts++
+      startCalibrationCapture(calibrationMode)
+    }
   }
 
   function maybeShowWakePrompt() {
@@ -331,10 +524,109 @@ Item {
 
   function retryWorker() {
     depsMissing = false
+    workerGaveUp = false
+    workerFailureCount = 0
     workerStatus = "starting"
     workerDetail = ""
-    if (workerProcess.running) workerProcess.running = false
-    restartWorkerTimer.restart()
+    workerStableTimer.stop()
+    restartWorkerTimer.stop()
+    restartWorkerTimer.interval = 500
+    if (workerProcess.running) {
+      // The replacement is scheduled from handleWorkerExit once this exit lands.
+      _workerStopRequested = true
+      workerProcess.running = false
+    } else {
+      restartWorkerTimer.restart()
+    }
+    syncSnapshot()
+  }
+
+  function handleWorkerExit(exitCode) {
+    workerReady = false
+    framingOk = false
+    workerStableTimer.stop()
+    // Any in-flight capture died with the worker (crash or requested restart).
+    if (calibrationRunning) {
+      calibrationRunning = false
+      calibrationNoticeError = true
+      calibrationNotice = "Detector stopped during calibration — please try again"
+      if (wakeOverlay.opened) wakeOverlay.showResult(false, calibrationNotice)
+    }
+    if (_workerStopRequested) {
+      _workerStopRequested = false
+      restartWorkerTimer.interval = 500
+      restartWorkerTimer.restart()
+      return
+    }
+    if (depsMissing) return
+    var reason = _workerLastError !== "" ? _workerLastError : "Worker exited (" + exitCode + ")"
+    _workerLastError = ""
+    workerFailureCount++
+    workerStatus = "error"
+    _state.badDurationSec = 0
+    _state.postureStage = "good"
+    if (workerFailureCount >= workerMaxFailures) {
+      workerGaveUp = true
+      restartWorkerTimer.stop()
+      workerDetail = Model.sanitizeText(reason + " — stopped after " + workerFailureCount + " failures", 140)
+    } else {
+      var delay = Math.min(workerBackoffMaxMs, workerBackoffBaseMs * Math.pow(2, workerFailureCount - 1))
+      workerDetail = Model.sanitizeText(reason + " — retrying in " + Math.round(delay / 1000) + "s", 140)
+      restartWorkerTimer.interval = delay
+      restartWorkerTimer.restart()
+    }
+    syncSnapshot()
+  }
+
+  // ------------------------------------------------------- context probe
+
+  function startContextProbe() {
+    if (contextProbe.running) return
+    _contextProbeGotResult = false
+    contextProbe.running = true
+    contextProbeDeadline.restart()
+  }
+
+  // Capture grants expire a fixed time after the last verified unlock.
+  readonly property int captureLeaseMs: 15000
+  function captureUntilMs() {
+    if (!captureAllowed || lastContextOkMs > Date.now()) return 0
+    return lastContextOkMs + captureLeaseMs
+  }
+
+  function markContextProbeFailed() {
+    contextHealthy = false
+  }
+
+  function handleContextLine(rawLine) {
+    var parts = String(rawLine || "").trim().split(/\s+/)
+    if (parts[0] === "LOCK") {
+      // Anchor freshness to when the probe observed the lock state, not when
+      // we read the line; a result delayed by a stall/suspend is rejected.
+      var observedMs = Number(parts[2])
+      var ageMs = Date.now() - observedMs
+      if ((parts[1] === "0" || parts[1] === "1") && isFinite(observedMs) && ageMs >= -1000 && ageMs <= contextMaxResultAgeMs) {
+        _contextProbeGotResult = true
+        isLocked = parts[1] === "1"
+        lastContextOkMs = observedMs
+        contextHealthy = true
+        // Renew the worker's capture lease only on a verified-unlocked probe,
+        // anchored at this probe's time rather than at delivery.
+        if (captureAllowed) sendWorkerCommand({ cmd: "renew_capture", captureUntilMs: captureUntilMs() })
+      } else {
+        markContextProbeFailed()
+      }
+    } else if (parts[0] === "CTX" && parts.length >= 3) {
+      // Overlay-only signals; never affect camera gating.
+      isFullscreen = parts[1] === "1"
+      isRecording = parts[2] === "1"
+    }
+  }
+
+  function checkContextStaleness(now) {
+    // A future-dated observation (wall clock stepped backward) is stale too.
+    var age = now - lastContextOkMs
+    if (contextHealthy && (age > contextStaleMs || age < 0)) markContextProbeFailed()
   }
 
   function requestCameraList() {
@@ -396,7 +688,9 @@ Item {
       mode: _state.mode,
       autoStandDetect: settings.autoStandDetect,
       baselines: baselines,
-      paused: shouldPauseCamera && !calibrationOpen
+      paused: shouldPauseCamera && !calibrationOpen,
+      captureAllowed: captureAllowed,
+      captureUntilMs: captureUntilMs()
     })
   }
 
@@ -421,6 +715,9 @@ Item {
 
     if (type === "ready") {
       depsMissing = false
+      workerReady = true
+      _workerLastError = ""
+      workerStableTimer.restart()
       if (Array.isArray(msg.cameras)) availableCameras = msg.cameras
       sendWorkerConfig()
       if (calibrationOpen) sendWorkerCommand({ cmd: "set_preview", enabled: true })
@@ -434,7 +731,10 @@ Item {
 
     if (type === "status") {
       workerStatus = String(msg.status || "running")
+      if (workerStatus !== "running") framingOk = false
       workerDetail = Model.sanitizeText(msg.detail || "", 120)
+      if (workerStatus === "error" && workerDetail !== "") _workerLastError = workerDetail
+      else if (workerStatus === "running") _workerLastError = ""
       if (msg.device) activeDevice = String(msg.device)
       if (workerStatus === "camera_busy" || workerStatus === "error" || workerStatus === "paused") {
         _state.badDurationSec = 0
@@ -454,20 +754,12 @@ Item {
       calibrationRunning = false
       var savedMode = String(msg.mode || "seated")
       if (msg.baseline && typeof msg.baseline === "object") {
-        var nextBases = {}
-        for (var k in baselines) nextBases[k] = baselines[k]
-        nextBases[savedMode] = msg.baseline
-        baselines = nextBases
-        saveBaselines()
-        _state.mode = savedMode
-        _state.postureStage = "good"
-        _state.badDurationSec = 0
-        calibrationNoticeError = false
-        var modeLabel = savedMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")
-        calibrationNotice = strings.t("calibrate.saved").arg(modeLabel)
-        if (wakeOverlay.opened) wakeOverlay.showResult(true, calibrationNotice)
-        sendWorkerConfig()
-        syncSnapshot()
+        var warnings = Array.isArray(msg.warnings) ? msg.warnings : []
+        if (warnings.length > 0) {
+          holdBaselineForReview(savedMode, msg.baseline, warnings)
+          return
+        }
+        commitBaseline(savedMode, msg.baseline)
       }
       return
     }
@@ -476,27 +768,51 @@ Item {
       calibrationRunning = false
       calibrationNoticeError = true
       calibrationNotice = Model.sanitizeText(msg.reason || "Calibration failed", 140)
+      _framingGoodSinceMs = 0
+      startAutoCooldown(3000)   // brief cooldown before auto-retry
       if (wakeOverlay.opened) wakeOverlay.showResult(false, calibrationNotice)
       return
     }
 
     if (type === "frame") {
+      var now = Date.now()
       workerStatus = "running"
+      // Freshness: sentAt (when the worker emitted it) detects frames queued
+      // behind a shell stall; ts (acquisition time) bounds how old the image
+      // is for the hands-free hold. Slow inference alone doesn't drop frames.
+      var captureMs = Number(msg.ts) * 1000
+      var sentMs = Number(msg.sentAt) * 1000
+      if (!isFinite(sentMs) || sentMs <= 0) sentMs = captureMs
+      var frameFresh = isFinite(sentMs) && sentMs > 0 && Math.abs(now - sentMs) <= 1000
+      if (!frameFresh) {
+        // Stale (queued behind a stall): drop it entirely so an old
+        // observation can't drive meters, previews or alerts.
+        framingOk = false
+        _framingGoodSinceMs = 0
+        return
+      }
+      _workerLastError = ""          // a good frame means any earlier error recovered
       framingOk = !!msg.framingOk
+      framingStaleTimer.restart()
       if (msg.preview && calibrationOpen) {
         previewFrameUrl = String(msg.preview)
       }
-      if (msg.calibrating) {
+      // The frame that finishes a capture still carries "calibrating" and can
+      // arrive after calibration_saved; only a live countdown means running.
+      if (msg.calibrating && Number(msg.calibrating.remainingSec) > 0) {
         calibrationRunning = true
         calibrationRemainingSec = Number(msg.calibrating.remainingSec) || 0
         calibrationSamples = Number(msg.calibrating.samples) || 0
       }
 
+      // The hold only counts images that are themselves recent.
+      if (isFinite(captureMs) && now - captureMs <= 2000) maybeAutoStartCalibration(captureMs)
+      else _framingGoodSinceMs = 0
+
       if (msg.eval && msg.eval.meters) {
         liveMeters = msg.eval.meters
       }
 
-      var now = Date.now()
       var dt = _lastFrameMs > 0 ? Math.min(3.0, Math.max(0.08, (now - _lastFrameMs) / 1000.0)) : 0.65
       _lastFrameMs = now
 
@@ -523,6 +839,23 @@ Item {
     }
   }
 
+  onCaptureAllowedChanged: sendWorkerConfig()
+
+  // Each mode gets its own full framing hold before an automatic capture.
+  // Switching mode (e.g. after a save, to do the other one) also cancels a
+  // pending auto-close so the new mode's hold can complete.
+  onCalibrationModeChanged: {
+    _framingGoodSinceMs = 0
+    _autoCalAttempts = 0   // fresh auto-capture budget for the new mode
+    _autoCloseAfterPersist = false   // a save still being written must not close the new mode
+    pendingBaseline = null           // switching mode discards an unreviewed capture
+    pendingBaselineWarnings = []
+    if (calibrationAutoCloseTimer.running) {
+      calibrationAutoCloseTimer.stop()
+      startAutoCooldown(1000)
+    }
+  }
+
   onShouldPauseCameraChanged: {
     sendWorkerConfig()
     refreshGlow()
@@ -540,24 +873,54 @@ Item {
       onRead: function(line) { root.handleWorkerLine(line) }
     }
 
-    onExited: function(exitCode) {
-      if (!root.depsMissing) {
-        root.workerStatus = "error"
-        root.workerDetail = "Worker exited (" + exitCode + ")"
-        restartWorkerTimer.restart()
-      }
-    }
+    onExited: function(exitCode) { root.handleWorkerExit(exitCode) }
+  }
+
+  // framingOk reflects only a recent frame: it clears when frames stop
+  // (camera busy, pause, lock, worker exit), so the UI never shows a stale
+  // "hold upright" instruction.
+  Timer {
+    id: framingStaleTimer
+    interval: 1000
+    repeat: false
+    onTriggered: root.framingOk = false
+  }
+
+  function startAutoCooldown(ms) {
+    autoCalCooldownTimer.interval = ms
+    autoCalCooldownTimer.restart()
+  }
+
+  Timer {
+    id: autoCalCooldownTimer
+    repeat: false
+  }
+
+  Timer {
+    id: calibrationAutoCloseTimer
+    interval: 1600
+    repeat: false
+    onTriggered: if (root.calibrationOpen && !root.calibrationRunning) root.closeCalibration()
   }
 
   Timer {
     id: restartWorkerTimer
-    interval: 4000
+    interval: root.workerBackoffBaseMs
     repeat: false
     onTriggered: {
-      if (!root.depsMissing && !workerProcess.running) {
+      if (!root.depsMissing && !root.workerGaveUp && !workerProcess.running) {
         workerProcess.running = true
       }
     }
+  }
+
+  // Failure counter only resets after the worker has stayed up (post-"ready")
+  // for a sustained period, or on explicit user retry.
+  Timer {
+    id: workerStableTimer
+    interval: root.workerStableMs
+    repeat: false
+    onTriggered: root.workerFailureCount = 0
   }
 
   // ------------------------------------------------------- ergonomic 1Hz tick
@@ -569,6 +932,7 @@ Item {
     running: true
     onTriggered: {
       var now = Date.now()
+      root.checkContextStaleness(now)
       // Auto-clear expired snooze
       if (root.snoozeUntilMs > 0 && now >= root.snoozeUntilMs) {
         root.snoozeUntilMs = 0
@@ -617,8 +981,19 @@ Item {
     repeat: true
     running: true
     triggeredOnStart: true
+    onTriggered: root.startContextProbe()
+  }
+
+  // Hard total deadline for one probe run; on expiry kill it and fail closed.
+  Timer {
+    id: contextProbeDeadline
+    interval: root.contextProbeDeadlineMs
+    repeat: false
     onTriggered: {
-      if (!contextProbe.running) contextProbe.running = true
+      if (contextProbe.running) {
+        root.markContextProbeFailed()
+        contextProbe.running = false
+      }
     }
   }
 
@@ -627,7 +1002,7 @@ Item {
     function onRawEvent(event) {
       var name = event ? String(event.name || "") : ""
       if (name === "fullscreen" || name === "activewindow" || name === "workspace" || name === "focusedmon") {
-        if (!contextProbe.running) contextProbe.running = true
+        root.startContextProbe()
       }
     }
   }
@@ -635,30 +1010,39 @@ Item {
   Process {
     id: contextProbe
     running: false
+    // Every external command has its own timeout, and the whole run is wrapped
+    // in an outer timeout (which kills the entire process group). A lock state
+    // that is unknown, times out, or is unparseable fails closed.
+    // The lock reply must be exactly "true" or "false"; anything else is FAIL.
+    // Line 1 ("LOCK 0|1 <observedAtMs>" or "LOCK FAIL") gates the camera;
+    // observedAtMs is taken *before* the query so any delay counts toward age. and is emitted as soon as the
+    // lock state is known. Line 2 ("CTX fs rec") only drives overlay
+    // suppression; its optional checks failing never pause the camera.
     command: [
-      "bash", "-lc",
-      "locked=0; " +
-      "if [[ $(omarchy-shell lock isLocked 2>/dev/null || echo false) == \"true\" ]]; then locked=1; fi; " +
-      "fs=0; " +
+      "timeout", "-k", "1", "8", "bash", "-lc",
+      "t() { timeout -k 1 2 \"$@\"; }; " +
+      "obs=$(date +%s%3N); " +
+      "lk=$(t omarchy-shell lock isLocked 2>/dev/null) || lk=''; " +
+      "if [[ $lk == true ]]; then echo \"LOCK 1 $obs\"; elif [[ $lk == false ]]; then echo \"LOCK 0 $obs\"; else echo 'LOCK FAIL'; fi; " +
+      "fs=0; rec=0; " +
       "if command -v hyprctl >/dev/null 2>&1; then " +
-      "  fs=$(hyprctl activewindow -j 2>/dev/null | jq -r 'if (.fullscreen // 0) == 2 then 1 else 0 end' 2>/dev/null || echo 0); " +
+      "  aw=$(t hyprctl activewindow -j 2>/dev/null) || aw=''; " +
+      "  [[ -n $aw ]] && fs=$(printf '%s' \"$aw\" | t jq -r 'if (.fullscreen // 0) == 2 then 1 else 0 end' 2>/dev/null); " +
+      "  [[ $fs == 1 ]] || fs=0; " +
       "fi; " +
-      "rec=0; " +
-      "if pgrep -x 'gpu-screen-recorder|wf-recorder|wl-screenrec' >/dev/null 2>&1; then rec=1; fi; " +
+      "if t pgrep -x 'gpu-screen-recorder|wf-recorder|wl-screenrec' >/dev/null 2>&1; then rec=1; fi; " +
       "if [[ $rec -eq 0 ]] && command -v pw-dump >/dev/null 2>&1; then " +
-      "  if pw-dump 2>/dev/null | jq -e 'any(.[]; .type == \"PipeWire:Interface:Node\" and (.info.props[\"media.class\"]? // \"\") == \"Stream/Input/Video\" and (.info.props[\"node.name\"]? // \"\" | test(\"xdg-desktop-portal|obs|screen|cast\"; \"i\")) and (.info.state? // \"\") == \"running\")' >/dev/null 2>&1; then rec=1; fi; " +
+      "  pw=$(t pw-dump 2>/dev/null) || pw=''; " +
+      "  if [[ -n $pw ]] && printf '%s' \"$pw\" | t jq -e 'any(.[]; .type == \"PipeWire:Interface:Node\" and (.info.props[\"media.class\"]? // \"\") == \"Stream/Input/Video\" and (.info.props[\"node.name\"]? // \"\" | test(\"xdg-desktop-portal|obs|screen|cast\"; \"i\")) and (.info.state? // \"\") == \"running\")' >/dev/null 2>&1; then rec=1; fi; " +
       "fi; " +
-      "printf '%s %s %s\\n' \"$locked\" \"$fs\" \"$rec\""
+      "printf 'CTX %s %s\\n' \"$fs\" \"$rec\""
     ]
     stdout: SplitParser {
-      onRead: function(line) {
-        var parts = String(line || "").trim().split(/\s+/)
-        if (parts.length >= 3) {
-          root.isLocked = parts[0] === "1"
-          root.isFullscreen = parts[1] === "1"
-          root.isRecording = parts[2] === "1"
-        }
-      }
+      onRead: function(line) { root.handleContextLine(line) }
+    }
+    onExited: function(exitCode) {
+      contextProbeDeadline.stop()
+      if (!root._contextProbeGotResult) root.markContextProbeFailed()
     }
   }
 
@@ -669,7 +1053,10 @@ Item {
     running: false
     command: [
       "bash", "-lc",
-      "mkdir -p \"$1\"; " +
+      // Owner-only: dir 0700, files 0600; also repairs permissions of existing state.
+      "umask 077; mkdir -p -m 700 \"$1\" && chmod 700 \"$1\"; " +
+      // Only the plugin's own files (and their leftover temp files) are repaired.
+      "find \"$1\" -maxdepth 1 -type f \\( -name baselines.json -o -name stats.json -o -name 'baselines.json.tmp.*' -o -name 'stats.json.tmp.*' \\) ! -perm 600 -exec chmod 600 {} + 2>/dev/null; " +
       "b='{}'; [[ -f \"$2\" ]] && b=$(cat \"$2\"); " +
       "s='{\"days\":{}}'; [[ -f \"$3\" ]] && s=$(cat \"$3\"); " +
       "printf 'B:%s\\nS:%s\\n' \"$(printf '%s' \"$b\" | tr -d '\\n')\" \"$(printf '%s' \"$s\" | tr -d '\\n')\"",
@@ -697,9 +1084,38 @@ Item {
     }
   }
 
+  // Atomic owner-only write: umask 077 + mktemp (0600) + explicit chmod, then rename.
+  readonly property string atomicWriteScript:
+    "umask 077; mkdir -p -m 700 \"$1\" && chmod 700 \"$1\" && " +
+    "tmp=$(mktemp \"$2.tmp.XXXXXX\") && " +
+    "{ printf '%s\\n' \"$3\" > \"$tmp\" && chmod 600 \"$tmp\" && mv -fT \"$tmp\" \"$2\"; } || { rm -f \"$tmp\"; exit 1; }"
+
   Process {
     id: baselineWriter
     running: false
+    onExited: function(exitCode) {
+      if (root._baselineSavePending) {
+        // A newer save is queued; persist that one before deciding anything.
+        root._baselineSavePending = false
+        root.saveBaselines()
+        return
+      }
+      var wanted = root._autoCloseAfterPersist
+      root._autoCloseAfterPersist = false
+      var wakeMsg = root._wakeSuccessPending
+      root._wakeSuccessPending = ""
+      if (exitCode !== 0) {
+        // Disarm hands-free capture: retaking would just hit the same disk error
+        // and replace a good in-memory capture. The user can Retry/Cancel.
+        root._autoCalAttempts = root.calibrationAutoMaxAttempts
+        root.calibrationNoticeError = true
+        root.calibrationNotice = "Baseline captured but could not be saved to disk (exit " + exitCode + ")"
+        if (wakeOverlay.opened) wakeOverlay.showResult(false, root.calibrationNotice)
+        return
+      }
+      if (wakeMsg !== "" && wakeOverlay.opened) wakeOverlay.showResult(true, wakeMsg)
+      if (wanted && root.calibrationOpen && !root.calibrationRunning) calibrationAutoCloseTimer.restart()
+    }
   }
 
   Process {
@@ -711,10 +1127,14 @@ Item {
     var json = JSON.stringify(baselines)
     baselineWriter.command = [
       "bash", "-lc",
-      "mkdir -p \"$1\" && tmp=\"$2.tmp.$$\" && printf '%s\\n' \"$3\" > \"$tmp\" && mv \"$tmp\" \"$2\"",
+      root.atomicWriteScript,
       "--", stateDir, baselinesPath, json
     ]
-    if (!baselineWriter.running) baselineWriter.running = true
+    if (baselineWriter.running) {
+      _baselineSavePending = true   // re-run with the latest baselines on exit
+      return
+    }
+    baselineWriter.running = true
   }
 
   function saveStats() {
@@ -723,7 +1143,7 @@ Item {
     var json = JSON.stringify(pruned)
     statsWriter.command = [
       "bash", "-lc",
-      "mkdir -p \"$1\" && tmp=\"$2.tmp.$$\" && printf '%s\\n' \"$3\" > \"$tmp\" && mv \"$tmp\" \"$2\"",
+      root.atomicWriteScript,
       "--", stateDir, statsPath, json
     ]
     if (!statsWriter.running) statsWriter.running = true
@@ -826,6 +1246,8 @@ Item {
 
     function quickCalibrate(modeName: string): string {
       var m = modeName === "standing" ? "standing" : root.postureMode
+      var blocked = root.quickCalibrateBlockedReason()
+      if (blocked !== "") return "rejected:" + blocked
       wakeOverlay.showPrompt()
       wakeOverlay.startQuickCapture()
       return "quickCalibrating:" + m
@@ -834,6 +1256,11 @@ Item {
     function testWakePrompt(): string {
       wakeOverlay.showPrompt()
       return "ok"
+    }
+
+    function retry(): string {
+      root.retryWorker()
+      return "retrying"
     }
 
     function testEye(): string {

@@ -35,12 +35,87 @@ DEFAULT_MODEL_PATH = os.path.normpath(
 )
 
 
-def emit(payload: Dict[str, Any]) -> None:
+def boottime() -> float:
+    """Monotonic seconds that keep advancing while the system is suspended."""
     try:
-        sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
+
+
+class _Emitter:
+    """Non-blocking NDJSON output.
+
+    The capture loop never waits on stdout: lines are queued and written by a
+    dedicated thread. If the shell stops reading, frame messages are dropped
+    (keeping at most `max_pending_frames`), so the loop keeps running and can
+    still enforce the capture lease and release the camera. Control messages
+    (status, calibration results, ...) are never dropped.
+    """
+
+    def __init__(self, write_line=None, max_pending_frames: int = 2) -> None:
+        self._write_line = write_line or self._stdout_write
+        self._max_frames = max_pending_frames
+        self._pending: "List[Tuple[bool, str]]" = []
+        self._cond = threading.Condition()
+        self._busy = False
+        self._thread: Optional[threading.Thread] = None
+        self.dropped_frames = 0
+
+    @staticmethod
+    def _stdout_write(line: str) -> None:
+        sys.stdout.write(line)
         sys.stdout.flush()
-    except BrokenPipeError:
-        os._exit(0)
+
+    def put(self, payload: Dict[str, Any]) -> None:
+        is_frame = payload.get("type") == "frame"
+        line = json.dumps(payload, separators=(",", ":")) + "\n"
+        with self._cond:
+            if is_frame:
+                frames = [i for i, (f, _) in enumerate(self._pending) if f]
+                while len(frames) >= self._max_frames:
+                    del self._pending[frames.pop(0)]
+                    frames = [i for i, (f, _) in enumerate(self._pending) if f]
+                    self.dropped_frames += 1
+            self._pending.append((is_frame, line))
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+            self._cond.notify()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                while not self._pending:
+                    self._cond.wait()
+                _, line = self._pending.pop(0)
+                self._busy = True
+            try:
+                self._write_line(line)
+            except BrokenPipeError:
+                os._exit(0)
+            except Exception:
+                pass
+            finally:
+                with self._cond:
+                    self._busy = False
+                    self._cond.notify_all()
+
+    def drain(self, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while self._pending or self._busy:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self._cond.wait(remaining)
+
+
+_emitter = _Emitter()
+
+
+def emit(payload: Dict[str, Any]) -> None:
+    _emitter.put(payload)
 
 
 def check_dependencies() -> Tuple[bool, List[str]]:
@@ -216,7 +291,31 @@ class PostureWorker:
         self.cmd_queue: "queue.Queue[Dict[str, Any]]" = queue.Queue()
         self.running = True
 
-        self.paused = False
+        # Fail closed: never touch the camera until the service has sent a
+        # configure message that explicitly permits capture.
+        self.paused = True
+        self.configured = False
+        # Hard gate from the service (screen locked / context probe unhealthy).
+        # Unlike `paused`, preview and calibration can never override it.
+        self.capture_allowed = False
+        # Lease: permission expires unless the service renews it after each
+        # successful unlocked probe, so a stalled shell cannot leave capture on.
+        # Two bounds must both hold: the service's grant expiry (wall-clock ms,
+        # anchored at the probe that verified the unlock) and a local cap from
+        # receipt on CLOCK_BOOTTIME, which keeps counting across suspend.
+        self.capture_lease_sec = 15.0
+        self.capture_deadline = 0.0
+        self.capture_until_ms = 0.0
+        # Set while a (possibly blocking) camera open/grab/read is in progress;
+        # the watchdog thread kills the process if one outlives the lease.
+        self._acquiring_since: Optional[float] = None
+        self.watchdog_grace_sec = 3.0
+        # Stops the watchdog only after final camera teardown (not on quit).
+        self._watchdog_stop = False
+        # Revocations are counted as soon as the stdin thread reads them, so a
+        # lock is honoured even while the main loop is blocked in a camera call.
+        self._revocations_seen = 0
+        self._revocations_applied = 0
         self.camera_device = "auto"
         self.active_device: Optional[str] = None
         self.sensitivity = "balanced"
@@ -245,11 +344,22 @@ class PostureWorker:
             try:
                 msg = json.loads(line)
                 if isinstance(msg, dict):
+                    self._note_incoming(msg)
                     self.cmd_queue.put(msg)
             except json.JSONDecodeError:
                 continue
         # Parent closed stdin -> exit cleanly
-        self.cmd_queue.put({"cmd": "quit"})
+        eof_quit = {"cmd": "quit"}
+        self._note_incoming(eof_quit)
+        self.cmd_queue.put(eof_quit)
+
+    def _note_incoming(self, msg: Dict[str, Any]) -> None:
+        """Runs on the stdin thread, before the command is queued."""
+        cmd = msg.get("cmd")
+        if cmd == "quit" or (
+            cmd == "configure" and "captureAllowed" in msg and msg["captureAllowed"] is not True
+        ):
+            self._revocations_seen += 1
 
     def _release_camera(self) -> None:
         if self.cap is not None:
@@ -272,6 +382,9 @@ class PostureWorker:
         if cmd == "quit":
             self.running = False
             self._release_camera()
+            # Only now is the quit "applied": while release() may block, the
+            # watchdog still sees it as a pending revocation.
+            self._revocations_applied += 1
             return
 
         if cmd == "configure":
@@ -291,6 +404,29 @@ class PostureWorker:
                 self.auto_stand_detect = bool(msg["autoStandDetect"])
             if "baselines" in msg and isinstance(msg["baselines"], dict):
                 self.baselines = msg["baselines"]
+            first_config = not self.configured
+            self.configured = True
+            if "captureAllowed" in msg:
+                # Only a literal JSON true authorizes capture; anything else denies.
+                allowed = msg["captureAllowed"] is True
+                if not allowed:
+                    self._revocations_applied += 1
+                if allowed:
+                    self._grant_lease(msg.get("captureUntilMs"))
+                if allowed != self.capture_allowed:
+                    self.capture_allowed = allowed
+                    if not allowed:
+                        # Revocation invalidates any outstanding grant; re-enabling
+                        # requires a fresh, valid captureUntilMs.
+                        self.capture_deadline = 0.0
+                        self.capture_until_ms = 0.0
+                        # Keep the requested preview state so it resumes when allowed
+                        # again, but stop any capture and abort a running calibration.
+                        self._release_camera()
+                        self._abort_calibration("Paused: screen locked or context unavailable")
+                        self._emit_status("paused")
+                    else:
+                        self.last_status = ""
             if "paused" in msg:
                 new_paused = bool(msg["paused"])
                 if new_paused != self.paused:
@@ -298,10 +434,17 @@ class PostureWorker:
                     if self.paused:
                         self._release_camera()
                         self.preview_enabled = False
-                        self.calibrating_mode = None
+                        self._abort_calibration("Paused")
                         self._emit_status("paused")
                     else:
                         self.last_status = ""
+            if first_config and not self.capture_permitted():
+                self._emit_status("paused")
+            return
+
+        if cmd == "renew_capture":
+            if self.capture_allowed:
+                self._grant_lease(msg.get("captureUntilMs"))
             return
 
         if cmd == "set_preview":
@@ -316,6 +459,25 @@ class PostureWorker:
             if target_mode not in ("seated", "standing"):
                 target_mode = "seated"
             duration = max(1.5, min(10.0, float(msg.get("durationSec", 3.0))))
+            headless = "preview" in msg and not bool(msg["preview"])
+            if headless and self.paused:
+                emit(
+                    {
+                        "type": "calibration_failed",
+                        "mode": target_mode,
+                        "reason": "Monitoring is paused",
+                    }
+                )
+                return
+            if not (self.configured and self.capture_allowed and self._lease_valid()):
+                emit(
+                    {
+                        "type": "calibration_failed",
+                        "mode": target_mode,
+                        "reason": "Camera is paused (screen locked or context unavailable)",
+                    }
+                )
+                return
             self.calibrating_mode = target_mode
             self.calibration_samples = []
             self.calibration_deadline = time.monotonic() + duration
@@ -338,6 +500,121 @@ class PostureWorker:
             emit({"type": "cameras", "cameras": camera.list_cameras()})
             return
 
+    def _grant_lease(self, until_ms: Any) -> None:
+        # If the previous lease already lapsed (suspend/stall) while we hold
+        # the camera or are calibrating, end that session before renewing so
+        # samples from both sides of the gap are never combined.
+        if self.capture_deadline and not self._lease_valid() and (
+            self.cap is not None or self.calibrating_mode
+        ):
+            self._gate_lost()
+        # Reject grants without a numeric expiry or whose expiry already passed
+        # (e.g. a stale command drained late); never mint a lease on receipt alone.
+        if isinstance(until_ms, bool) or not isinstance(until_ms, (int, float)):
+            return
+        remaining_s = (float(until_ms) - time.time() * 1000.0) / 1000.0
+        # Reject expired grants and ones further out than a lease can be
+        # (a future-dated observation, e.g. after the wall clock stepped back).
+        if remaining_s <= 0 or remaining_s > self.capture_lease_sec + 1.0:
+            return
+        self.capture_until_ms = float(until_ms)
+        # Local deadline never outlives the grant's remaining lifetime.
+        self.capture_deadline = boottime() + min(self.capture_lease_sec, remaining_s)
+
+    def _lease_valid(self) -> bool:
+        return boottime() < self.capture_deadline and time.time() * 1000.0 < self.capture_until_ms
+
+    def _watchdog_loop(self) -> None:
+        """Independent enforcement of the capture lease.
+
+        A driver call (VideoCapture open/grab/read) can block indefinitely, and
+        the main loop cannot release the device while it is stuck. If an
+        acquisition is in progress after the lease expired (or has been stuck
+        for an absurdly long time), terminate the process: the kernel then
+        closes the device, and the service restarts us with backoff.
+        """
+        invalid_since: Optional[float] = None
+        while not self._watchdog_stop:
+            now = boottime()
+            holding = self.cap is not None or self._acquiring_since is not None
+            revoke_pending = self._revocations_seen > self._revocations_applied
+            if holding and (not self._lease_valid() or revoke_pending):
+                # The main loop releases within ~1s of expiry; if it hasn't
+                # after the grace period it is stuck (set/scan/infer/read).
+                if invalid_since is None:
+                    invalid_since = now
+                expired_too_long = now - invalid_since > self.watchdog_grace_sec
+            else:
+                invalid_since = None
+                expired_too_long = False
+            # Stuck-call detection uses monotonic time so a suspend in the
+            # middle of a driver call isn't mistaken for a hang.
+            started = self._acquiring_since
+            stuck_call = started is not None and time.monotonic() - started > 20.0
+            if expired_too_long or stuck_call:
+                # No diagnostic write: stderr may be a full pipe and block.
+                # The exit code (75) is the signal the service reports.
+                os._exit(75)
+            time.sleep(0.5)
+
+    def _acquire(self, fn):
+        self._acquiring_since = time.monotonic()
+        try:
+            return fn()
+        finally:
+            self._acquiring_since = None
+
+    def _check_calibration_deadline(
+        self, reason: str = "No camera frames — check that the webcam is connected and free"
+    ) -> None:
+        """Fail a calibration whose deadline passed without enough frames.
+
+        Covers the no-frame paths (camera busy/unplugged/read failures), where
+        the normal per-frame deadline check never runs.
+        """
+        if self.calibrating_mode and time.monotonic() > self.calibration_deadline + 2.0:
+            self._abort_calibration(reason)
+
+    def _collect_calibration_sample(self, feats: Optional[Dict[str, Any]], remaining: float) -> None:
+        # Collect only well-framed samples during the steady hold window;
+        # too few -> calibration_failed (and the service may auto-retry).
+        if feats and feats.get("framingOk") and remaining <= 2.2:
+            self.calibration_samples.append(feats)
+
+    def _gate_lost(self) -> None:
+        """Permission ended mid-iteration (lease expiry, lock, suspend).
+
+        Release the device and abort any calibration in progress, so samples
+        from before and after the interruption are never combined.
+        """
+        self._release_camera()
+        if self.calibrating_mode:
+            self._abort_calibration("Paused: camera permission expired or revoked")
+        self._emit_status("paused")
+
+    def _abort_calibration(self, reason: str) -> None:
+        mode = self.calibrating_mode
+        self.calibrating_mode = None
+        self.calibration_samples = []
+        self.fast_capture = False
+        if mode:
+            emit({"type": "calibration_failed", "mode": mode, "reason": reason})
+
+    def capture_permitted(self) -> bool:
+        """Single gate for opening/reading the camera.
+
+        Requires an explicit configure from the service, the hard
+        capture_allowed flag, and an unexpired capture lease; the soft `paused` flag may be overridden only by
+        an active preview (interactive calibration).
+        """
+        if not self.configured or not self.capture_allowed:
+            return False
+        if self._revocations_seen > self._revocations_applied:
+            return False  # a lock/quit was received but not yet processed
+        if not self._lease_valid():
+            return False
+        return not self.paused or self.preview_enabled
+
     def _ensure_camera(self) -> bool:
         import cv2
 
@@ -354,17 +631,31 @@ class PostureWorker:
                 self._emit_status("camera_busy", holder)
                 return False
 
-            cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
-            if not cap.isOpened():
-                cap.release()
-                self._emit_status("camera_busy", "device unavailable")
+            # Re-check right before opening: the scan above can block/suspend.
+            if not self.capture_permitted():
                 return False
 
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            cap.set(cv2.CAP_PROP_FPS, 15)
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            self.cap = cap
+            # Watchdog covers the whole open + setup, until ownership moves to self.cap.
+            def _open_and_setup():
+                c = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+                if not c.isOpened():
+                    c.release()
+                    return None
+                c.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                c.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                c.set(cv2.CAP_PROP_FPS, 15)
+                c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                return c
+
+            self._acquiring_since = time.monotonic()
+            try:
+                cap = _open_and_setup()
+                if cap is None:
+                    self._emit_status("camera_busy", "device unavailable")
+                    return False
+                self.cap = cap
+            finally:
+                self._acquiring_since = None
             self.active_device = dev
             self.consecutive_read_failures = 0
             self.last_status = ""
@@ -399,10 +690,14 @@ class PostureWorker:
             )
             return
 
-        self.baselines[target_mode] = baseline
-        self.mode = target_mode
-        self.smoothed = None
-        emit({"type": "calibration_saved", "mode": target_mode, "baseline": baseline})
+        warnings = metrics.assess_baseline(baseline, self.baselines.get(target_mode))
+        if not warnings:
+            self.baselines[target_mode] = baseline
+            self.mode = target_mode
+            self.smoothed = None
+        # A warned baseline stays inactive here: the service reviews it
+        # (keep/retake) and, if kept, sends it back via configure.
+        emit({"type": "calibration_saved", "mode": target_mode, "baseline": baseline, "warnings": warnings})
 
     def run(self) -> None:
         ok, missing = check_dependencies()
@@ -423,6 +718,7 @@ class PostureWorker:
 
         reader = threading.Thread(target=self._stdin_loop, daemon=True)
         reader.start()
+        threading.Thread(target=self._watchdog_loop, daemon=True).start()
 
         emit(
             {
@@ -444,23 +740,44 @@ class PostureWorker:
             if not self.running:
                 break
 
-            if self.paused and not self.preview_enabled:
+            if not self.capture_permitted():
+                self._release_camera()
+                if self.calibrating_mode:
+                    self._abort_calibration("Paused: camera permission expired or revoked")
+                self._emit_status("paused")  # deduplicated
                 time.sleep(0.25)
                 continue
 
             if not self._ensure_camera():
+                self._check_calibration_deadline()
                 time.sleep(2.5 if self.preview_enabled else 4.0)
                 continue
 
             loop_start = time.monotonic()
 
+            # Re-check immediately before every acquisition: opening the device
+            # or the holder scan may have blocked past lease expiry.
+            if not self.capture_permitted():
+                self._gate_lost()
+                continue
+
             # Flush 1 stale buffered frame on low-FPS monitoring so we analyze the latest posture
             if not self.preview_enabled:
-                self.cap.grab()
+                self._acquire(self.cap.grab)
+                if not self.capture_permitted():
+                    self._gate_lost()
+                    continue
 
-            ok_read, frame = self.cap.read()
+            ok_read, frame = self._acquire(self.cap.read)
+            captured_at = time.time()  # acquisition time, carried through inference
+            # A blocking read may straddle expiry/suspend: discard and release.
+            if not self.capture_permitted():
+                frame = None
+                self._gate_lost()
+                continue
             if not ok_read or frame is None:
                 self.consecutive_read_failures += 1
+                self._check_calibration_deadline()
                 if self.consecutive_read_failures >= 3:
                     self._release_camera()
                     self._emit_status("camera_busy", "read interrupted")
@@ -475,7 +792,15 @@ class PostureWorker:
                 kps, pad_info = self.engine.infer(frame)
             except Exception as exc:
                 self._emit_status("error", f"Inference error: {exc}")
+                self._check_calibration_deadline("Pose inference kept failing — calibration aborted")
                 time.sleep(1.0)
+                continue
+
+            # Re-check right after inference (which can span a lock or lease
+            # expiry): before collecting samples, committing a calibration or
+            # publishing anything from this frame.
+            if not self.capture_permitted():
+                self._gate_lost()
                 continue
 
             feats = metrics.extract_features(kps)
@@ -483,7 +808,7 @@ class PostureWorker:
 
             payload: Dict[str, Any] = {
                 "type": "frame",
-                "ts": time.time(),
+                "ts": captured_at,
                 "present": bool(feats),
                 "framingOk": framing_ok,
                 "mode": self.mode,
@@ -491,9 +816,7 @@ class PostureWorker:
 
             if self.calibrating_mode:
                 remaining = max(0.0, self.calibration_deadline - time.monotonic())
-                if feats and remaining <= 2.2:
-                    # Collect samples during the steady hold window
-                    self.calibration_samples.append(feats)
+                self._collect_calibration_sample(feats, remaining)
                 payload["calibrating"] = {
                     "mode": self.calibrating_mode,
                     "remainingSec": round(remaining, 2),
@@ -501,6 +824,8 @@ class PostureWorker:
                 }
                 if remaining <= 0.0:
                     self._finish_calibration()
+                    # Capture is over; don't let this frame re-mark it as running.
+                    payload.pop("calibrating", None)
 
             if feats:
                 self.smoothed = metrics.smooth_features(feats, self.smoothed, alpha=0.28)
@@ -522,6 +847,9 @@ class PostureWorker:
             if self.preview_enabled:
                 payload["preview"] = render_calibration_preview(frame, kps, pad_info, framing_ok)
 
+            # Delivery timestamp: lets the service tell queued (stale) frames
+            # apart from frames that were merely slow to process.
+            payload["sentAt"] = time.time()
             emit(payload)
 
             target_period = 0.12 if (self.preview_enabled or self.fast_capture) else 0.90
@@ -530,16 +858,19 @@ class PostureWorker:
             time.sleep(sleep_s)
 
         self._release_camera()
+        self._watchdog_stop = True
 
 
 def main() -> None:
     if "--check-deps" in sys.argv:
         ok, missing = check_dependencies()
         emit({"ok": ok, "missing": missing})
+        _emitter.drain(2.0)
         sys.exit(0 if ok else 2)
 
     if "--list-cameras" in sys.argv:
         emit({"cameras": camera.list_cameras()})
+        _emitter.drain(2.0)
         sys.exit(0)
 
     model_path = DEFAULT_MODEL_PATH
@@ -548,7 +879,10 @@ def main() -> None:
             model_path = sys.argv[i + 1]
 
     worker = PostureWorker(model_path=model_path)
-    worker.run()
+    try:
+        worker.run()
+    finally:
+        _emitter.drain(2.0)
 
 
 if __name__ == "__main__":

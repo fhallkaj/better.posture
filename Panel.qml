@@ -76,7 +76,7 @@ Panel {
     if (effectiveStatus === "stretching") return "#4ADE80"
     if (effectiveStatus === "red") return "#FF3B30"
     if (effectiveStatus === "amber" || effectiveStatus === "grace") return "#FF9F1C"
-    if (effectiveStatus === "missingDeps" || effectiveStatus === "error") return "#FF6B6B"
+    if (effectiveStatus === "missingDeps" || effectiveStatus === "error" || effectiveStatus === "workerStopped") return "#FF6B6B"
     if (svc && svc.sitBreakOverdue) return "#38BDF8"
     if (postureMode === "standing" && effectiveStatus === "good") return "#34D399"
     if (effectiveStatus === "good") return barForeground
@@ -84,8 +84,8 @@ Panel {
   }
 
   readonly property string barGlyph: {
-    if (effectiveStatus === "missingDeps" || effectiveStatus === "error") return "󰀪"
-    if (effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "cameraBusy") return "󰏤"
+    if (effectiveStatus === "missingDeps" || effectiveStatus === "error" || effectiveStatus === "workerStopped") return "󰀪"
+    if (effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "cameraBusy" || effectiveStatus === "contextUnknown") return "󰏤"
     if (postureMode === "standing") return "󰙃"
     return "󰠖"
   }
@@ -100,7 +100,7 @@ Panel {
 
   readonly property string barTimerText: {
     if (!svc || !showBarTimer || (bar && bar.vertical)) return ""
-    if (effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "missingDeps" || effectiveStatus === "uncalibrated") return ""
+    if (effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "missingDeps" || effectiveStatus === "uncalibrated" || effectiveStatus === "workerStopped" || effectiveStatus === "contextUnknown") return ""
     if (postureMode === "standing") return strings.t("stats.minutesShort").arg(Commons.I18n.formatNumber(standingStreakMin))
     return strings.t("stats.minutesShort").arg(Commons.I18n.formatNumber(sittingStreakMin))
   }
@@ -125,7 +125,7 @@ Panel {
 
   function tooltipText() {
     var s = statusLabel(effectiveStatus)
-    if (!svc || effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "cameraBusy" || effectiveStatus === "missingDeps") {
+    if (!svc || effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "cameraBusy" || effectiveStatus === "missingDeps" || effectiveStatus === "workerStopped" || effectiveStatus === "contextUnknown") {
       return Model.sanitizeText(strings.t("tooltip.paused").arg(s), 140)
     }
     var modeTxt = postureMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")
@@ -174,7 +174,7 @@ Panel {
         color: root.statusColor
         mode: root.postureMode
         hunched: root.effectiveStatus === "grace" || root.effectiveStatus === "amber" || root.effectiveStatus === "red"
-        paused: root.effectiveStatus === "paused" || root.effectiveStatus === "snoozed" || root.effectiveStatus === "cameraBusy"
+        paused: root.effectiveStatus === "paused" || root.effectiveStatus === "snoozed" || root.effectiveStatus === "cameraBusy" || root.effectiveStatus === "contextUnknown"
       }
 
       // Small state dot for immediate peripheral cue
@@ -402,6 +402,63 @@ Panel {
               }
             }
 
+            // 2a'. Worker gave up after repeated crashes: terminal state, explicit retry
+            Rectangle {
+              visible: !!root.svc && root.svc.workerGaveUp && !root.svc.depsMissing
+              width: parent.width
+              height: stoppedCol.implicitHeight + Style.space(20)
+              radius: Math.min(Style.space(8), Style.cornerRadius)
+              color: Util.alpha("#FF3B30", 0.12)
+              border.width: 1
+              border.color: Util.alpha("#FF3B30", 0.40)
+
+              Column {
+                id: stoppedCol
+                anchors.fill: parent
+                anchors.margins: Style.space(10)
+                spacing: Style.space(8)
+
+                PlainText {
+                  text: strings.t("state.workerStopped")
+                  color: "#FF6B6B"
+                  font.family: root.fontFamily
+                  font.bold: true
+                  font.pixelSize: Style.font.body
+                }
+
+                PlainText {
+                  width: parent.width
+                  text: strings.t("worker.stoppedBody")
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  wrapMode: Text.WordWrap
+                }
+
+                Rectangle {
+                  width: stoppedRetryLbl.implicitWidth + Style.space(16)
+                  height: Style.space(28)
+                  radius: Math.min(Style.space(5), Style.cornerRadius)
+                  color: root.surfaceFill
+
+                  PlainText {
+                    id: stoppedRetryLbl
+                    anchors.centerIn: parent
+                    text: strings.t("action.retry")
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
+
+                  MouseArea {
+                    anchors.fill: parent
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: if (root.svc) root.svc.retryWorker()
+                  }
+                }
+              }
+            }
+
             // 2b. Status Hero Header (tinted card when warning/alert is active)
             Rectangle {
               width: parent.width
@@ -454,7 +511,7 @@ Panel {
                   PlainText {
                     text: root.effectiveStatus === "amber" || root.effectiveStatus === "red" || root.effectiveStatus === "grace"
                       ? root.issueLabel(root.primaryIssue)
-                      : (root.svc && root.svc.workerDetail !== "" && (root.effectiveStatus === "cameraBusy" || root.effectiveStatus === "error")
+                      : (root.svc && root.svc.workerDetail !== "" && (root.effectiveStatus === "cameraBusy" || root.effectiveStatus === "error" || root.effectiveStatus === "workerStopped")
                         ? root.svc.workerDetail
                         : (root.postureMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")))
                     color: root.effectiveStatus === "red" ? "#FF6B6B"

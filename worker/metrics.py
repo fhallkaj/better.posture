@@ -198,6 +198,74 @@ def build_baseline(samples: Sequence[Dict[str, Any]]) -> Optional[Dict[str, floa
     return baseline
 
 
+# Calibration quality limits. Angles are absolute (level = 0 deg regardless of
+# camera placement). Height/size limits are camera-dependent, so they only catch
+# clearly extreme captures. Comparisons with the previous baseline of the same
+# mode catch "calibrated while slouching" relative to an earlier good capture.
+BASELINE_QUALITY = {
+    "head_tilt_deg": 8.0,
+    "shoulder_tilt_deg": 7.0,
+    "min_neck_norm": 0.30,
+    "max_shoulder_width": 0.72,
+    "max_drop_vs_prev": 0.10,      # nose drop, fraction of shoulder width
+    "max_compress_vs_prev": 0.15,  # neck height compression vs previous
+    "max_forward_vs_prev": 0.10,   # head/shoulder ratio growth vs previous
+}
+
+
+def assess_baseline(
+    baseline: Dict[str, Any], previous: Optional[Dict[str, Any]] = None
+) -> List[Dict[str, Any]]:
+    """Return warnings for a baseline that looks like it was taken in bad posture.
+
+    Each warning is {"code": str, "value": number}. Empty list = looks fine.
+    """
+    q = BASELINE_QUALITY
+    warnings: List[Dict[str, Any]] = []
+
+    def f(d: Optional[Dict[str, Any]], k: str) -> Optional[float]:
+        try:
+            v = d.get(k) if d else None
+            return float(v) if v is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    roll = f(baseline, "eyeRollDeg")
+    if roll is not None and abs(roll) > q["head_tilt_deg"]:
+        warnings.append({"code": "headTilt", "value": round(abs(roll))})
+    sh_tilt = f(baseline, "shoulderTiltDeg")
+    if sh_tilt is not None and abs(sh_tilt) > q["shoulder_tilt_deg"]:
+        warnings.append({"code": "shoulderTilt", "value": round(abs(sh_tilt))})
+
+    neck = f(baseline, "neckLengthNorm")
+    sh_w = f(baseline, "shoulderWidth")
+    ratio = f(baseline, "headToShoulderRatio")
+    nose_y = f(baseline, "noseY")
+
+    prev_neck = f(previous, "neckLengthNorm")
+    prev_sh_w = f(previous, "shoulderWidth")
+    prev_ratio = f(previous, "headToShoulderRatio")
+    prev_nose_y = f(previous, "noseY")
+
+    slouched_vs_prev = False
+    if previous and None not in (neck, nose_y, prev_neck, prev_nose_y, prev_sh_w) and prev_neck > 0 and prev_sh_w > 0:
+        drop = (nose_y - prev_nose_y) / prev_sh_w
+        compress = (prev_neck - neck) / prev_neck
+        if drop > q["max_drop_vs_prev"] or compress > q["max_compress_vs_prev"]:
+            slouched_vs_prev = True
+            warnings.append({"code": "lowerThanBefore", "value": round(max(drop, compress) * 100)})
+    if previous and ratio is not None and prev_ratio and prev_ratio > 0:
+        growth = ratio / prev_ratio - 1.0
+        if growth > q["max_forward_vs_prev"]:
+            warnings.append({"code": "headForwardVsBefore", "value": round(growth * 100)})
+
+    if not slouched_vs_prev and neck is not None and neck < q["min_neck_norm"]:
+        warnings.append({"code": "headLow", "value": round(neck, 2)})
+    if sh_w is not None and sh_w > q["max_shoulder_width"]:
+        warnings.append({"code": "tooClose", "value": round(sh_w * 100)})
+    return warnings
+
+
 def smooth_features(
     current: Dict[str, Any],
     previous: Optional[Dict[str, Any]],
