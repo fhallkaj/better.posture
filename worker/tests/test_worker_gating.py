@@ -34,6 +34,21 @@ class WorkerCaptureGateTests(unittest.TestCase):
     def failures(self):
         return [m for m in self.emitted if m.get("type") == "calibration_failed"]
 
+    def test_damaged_baselines_are_ignored(self):
+        good = {"shoulderWidth": 0.3, "headToShoulderRatio": 0.5, "neckLengthNorm": 0.4, "noseY": 0.3, "shoulderMidY": 0.5}
+        self.configure(baselines={
+            "seated": {"shoulderWidth": 1},
+            "standing": good,
+            "lying": good,
+        })
+        self.assertEqual(self.w.baselines, {"standing": good})
+        self.configure(baselines={"seated": dict(good, noseY="0.3"), "standing": dict(good, noseY=True)})
+        self.assertEqual(self.w.baselines, {})
+        self.configure(baselines={"seated": dict(good, noseY=10 ** 400), "standing": good})
+        self.assertEqual(self.w.baselines, {"standing": good})
+        self.configure(baselines={"seated": dict(good, eyeRollDeg=None), "standing": dict(good, shoulderTiltDeg=2.0)})
+        self.assertEqual(self.w.baselines, {"standing": dict(good, shoulderTiltDeg=2.0)})
+
     def test_starts_paused_until_configured(self):
         self.assertFalse(self.w.capture_permitted())
         self.w._handle_command({"cmd": "set_preview", "enabled": True})
@@ -346,6 +361,29 @@ class WorkerCaptureGateTests(unittest.TestCase):
         self.assertIsNone(self.w.calibrating_mode)
         self.assertEqual(len(self.failures()), 1)
 
+
+
+class WorkerStdioTests(unittest.TestCase):
+    def test_exits_nonzero_without_a_protocol_channel(self):
+        with mock.patch.object(posture_worker, "_configure_stdio"), \
+             mock.patch.object(posture_worker.sys, "stdin", None), \
+             mock.patch.object(posture_worker.sys, "argv", ["w", "--model", "m.onnx"]), \
+             mock.patch.object(posture_worker, "PostureWorker") as worker:
+            with self.assertRaises(SystemExit) as cm:
+                posture_worker.main()
+        self.assertEqual(cm.exception.code, 3)
+        worker.assert_not_called()
+
+    def test_output_only_commands_need_no_stdin(self):
+        with mock.patch.object(posture_worker, "_configure_stdio"), \
+             mock.patch.object(posture_worker.sys, "stdin", None), \
+             mock.patch.object(posture_worker.sys, "argv", ["w", "--list-cameras"]), \
+             mock.patch.object(posture_worker.camera, "list_cameras", return_value=[]), \
+             mock.patch.object(posture_worker, "emit") as emitted:
+            with self.assertRaises(SystemExit) as cm:
+                posture_worker.main()
+        self.assertEqual(cm.exception.code, 0)
+        emitted.assert_called_once_with({"cameras": []})
 
 
 class WorkerCameraOpenTests(unittest.TestCase):

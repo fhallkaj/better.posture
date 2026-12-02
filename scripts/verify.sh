@@ -22,4 +22,7 @@ python3 -m unittest discover -s "$REPO_DIR/worker/tests" -p "test_*.py" -v
 echo "==> 4. Running PostureModel.js state machine tests"
 node "$REPO_DIR/worker/tests/test_posture_model.mjs"
 
+echo "==> 5. Running Windows app tests (Qt tests skip without PySide6)"
+python3 -m unittest discover -s "$REPO_DIR/windows/tests" -t "$REPO_DIR/windows/tests" -v
+
 echo "==> All checks passed!"

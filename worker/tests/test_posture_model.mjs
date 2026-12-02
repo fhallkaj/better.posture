@@ -208,4 +208,27 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.ok(!safe.includes("<") && !safe.includes(">"));
 }
 
-console.log("PostureModel.js tests passed (6 suites)");
+// 7. Stored baselines: only usable modes count as calibrated
+{
+  const good = { shoulderWidth: 0.3, headToShoulderRatio: 0.5, neckLengthNorm: 0.4, noseY: 0.3, shoulderMidY: 0.5 };
+  assert.deepEqual(Model.validBaselines({ seated: { shoulderWidth: 1 }, standing: good, lying: good }), { standing: good });
+  assert.deepEqual(Model.validBaselines({ seated: { ...good, eyeRollDeg: null } }), {});
+  assert.deepEqual(Model.validBaselines({ seated: { ...good, noseY: "0.3" } }), {});
+  assert.deepEqual(Model.validBaselines(JSON.parse('{"seated": {"shoulderWidth": 0.3, "headToShoulderRatio": 0.5, "neckLengthNorm": 0.4, "noseY": 1e400, "shoulderMidY": 0.5}}')), {});
+  assert.deepEqual(Model.validBaselines({ seated: { ...good, shoulderTiltDeg: 2 } }), { seated: { ...good, shoulderTiltDeg: 2 } });
+  assert.deepEqual(Model.validBaselines(null), {});
+}
+
+// 8. Restored stats: partial or damaged days are normalized
+{
+  const key = Model.dateKeyFor(BASE_NOW);
+  const pruned = Model.pruneStats({ days: { [key]: { breaksTaken: 2, goodSec: "x", badSec: -5 } } }, BASE_NOW);
+  assert.deepEqual(pruned.days[key], { ...Model.emptyDay(), breaksTaken: 2 });
+  const s = Model.createState();
+  s.stats = Model.pruneStats({ days: { [key]: {} } }, BASE_NOW);
+  s.sittingStreakSec = 600; // a break only counts after sitting a while
+  Model.markBreakTaken(s, BASE_NOW);
+  assert.equal(s.stats.days[key].breaksTaken, 1);
+}
+
+console.log("PostureModel.js tests passed (8 suites)");

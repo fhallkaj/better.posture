@@ -272,8 +272,9 @@ Item {
 
   function snoozeMinutes(minutes) {
     var mins = Math.max(1, Number(minutes) || 15)
-    manualPaused = false
+    // Deadline first: clearing the pause first would briefly unpause the camera.
     snoozeUntilMs = Date.now() + mins * 60 * 1000
+    manualPaused = false
     _state.postureStage = "good"
     _state.badDurationSec = 0
     sendWorkerConfig()
@@ -283,8 +284,8 @@ Item {
   function snoozeUntilTomorrow() {
     var d = new Date()
     d.setHours(24, 0, 0, 0)
-    manualPaused = false
     snoozeUntilMs = d.getTime()
+    manualPaused = false
     _state.postureStage = "good"
     _state.badDurationSec = 0
     sendWorkerConfig()
@@ -1068,7 +1069,7 @@ Item {
         if (str.indexOf("B:") === 0) {
           try {
             var parsedB = JSON.parse(str.slice(2))
-            if (parsedB && typeof parsedB === "object") root.baselines = parsedB
+            if (parsedB && typeof parsedB === "object") root.baselines = Model.validBaselines(parsedB)
           } catch (e) {}
         } else if (str.indexOf("S:") === 0) {
           try {

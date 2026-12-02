@@ -134,6 +134,25 @@ class InUseTests(unittest.TestCase):
             self.assertIsNone(self.busy(consumers, None, own=[PY], self_holds=True))
         scan.assert_not_called()
 
+    def test_host_chain_covers_a_venv_launcher(self):
+        # tray(10) -> venv pythonw redirector(20) -> worker(30)
+        parents = {30: 20, 20: 10, 10: 1}
+        self.assertEqual(cw.host_chain(parents, 30, 20), {20})
+        self.assertEqual(cw.host_chain(parents, 30, 10), {20, 10})
+
+    def test_host_chain_ignores_non_ancestors(self):
+        parents = {30: 20, 20: 10, 10: 1, 99: 10}
+        self.assertEqual(cw.host_chain(parents, 30, 99), set())
+        self.assertEqual(cw.host_chain(parents, 30, None), set())
+        self.assertEqual(cw.host_chain({30: 20, 20: 30}, 30, 5), set())  # pid reuse loop
+        self.assertEqual(cw.host_chain({5: 4, 4: 3, 3: 2, 2: 1}, 5, 1), set())  # 4 hops: too far
+
+    def test_host_pid_comes_from_the_environment(self):
+        with mock.patch.dict(os.environ, {"BETTER_POSTURE_HOST_PID": "1234"}):
+            self.assertEqual(cw._announced_host_pid(), 1234)
+        with mock.patch.dict(os.environ, {"BETTER_POSTURE_HOST_PID": "x"}):
+            self.assertIsNone(cw._announced_host_pid())
+
     def test_active_packaged_app_is_always_trusted(self):
         with mock.patch.object(cw, "_process_snapshot") as scan:
             self.assertEqual(self.busy([(CAM_APP, True, 5, 0)], None), "WindowsCamera")

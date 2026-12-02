@@ -426,7 +426,13 @@ class PostureWorker:
             if "autoStandDetect" in msg:
                 self.auto_stand_detect = bool(msg["autoStandDetect"])
             if "baselines" in msg and isinstance(msg["baselines"], dict):
-                self.baselines = msg["baselines"]
+                # A damaged stored baseline would crash evaluation on every
+                # frame; such a mode is treated as uncalibrated instead.
+                self.baselines = {
+                    m: b
+                    for m, b in msg["baselines"].items()
+                    if m in ("seated", "standing") and metrics.valid_baseline(b)
+                }
             first_config = not self.configured
             self.configured = True
             if "captureAllowed" in msg:
@@ -884,19 +890,59 @@ class PostureWorker:
         self._watchdog_stop = True
 
 
+def _windows_std_stream(handle_id: int, mode: str) -> Any:
+    """Text stream over an inherited Win32 std handle, or None.
+
+    A GUI-subsystem parent (pythonw.exe, the windowed frozen app) can start
+    Python without CRT-level stdio even though valid pipe handles were passed.
+    """
+    try:
+        import ctypes
+        import msvcrt
+
+        get_std = ctypes.windll.kernel32.GetStdHandle
+        get_std.restype = ctypes.c_void_p
+        handle = get_std(handle_id)
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            return None
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY if mode == "r" else os.O_WRONLY)
+        return open(fd, mode, encoding="utf-8", newline="\n" if mode == "w" else None, buffering=1 if mode == "w" else -1)
+    except Exception:
+        return None
+
+
 def _configure_stdio() -> None:
     """NDJSON must be UTF-8 with bare \n line endings on every platform."""
     if sys.platform != "win32":
         return
+    if sys.stdin is None:
+        sys.stdin = _windows_std_stream(-10, "r")  # STD_INPUT_HANDLE
+    if sys.stdout is None:
+        sys.stdout = _windows_std_stream(-11, "w")  # STD_OUTPUT_HANDLE
+    if sys.stderr is None:
+        sys.stderr = _windows_std_stream(-12, "w")  # STD_ERROR_HANDLE: tracebacks to the log
     for stream, kw in ((sys.stdout, {"newline": "\n"}), (sys.stdin, {})):
+        if stream is None:
+            continue
         try:
             stream.reconfigure(encoding="utf-8", **kw)
         except (AttributeError, ValueError):
             pass
 
 
+def _require_streams(*names: str) -> None:
+    """Exit non-zero if a required std stream is missing, so the host's
+    restart policy sees it instead of a worker idling unreachable."""
+    missing = [n for n in names if getattr(sys, n) is None]
+    if missing:
+        if sys.stderr is not None:
+            sys.stderr.write("posture_worker: %s unavailable\n" % "/".join(missing))
+        sys.exit(3)
+
+
 def main() -> None:
     _configure_stdio()
+    _require_streams("stdout")
     if "--check-deps" in sys.argv:
         ok, missing = check_dependencies()
         emit({"ok": ok, "missing": missing})
@@ -908,6 +954,7 @@ def main() -> None:
         _emitter.drain(2.0)
         sys.exit(0)
 
+    _require_streams("stdin")
     model_path = DEFAULT_MODEL_PATH
     for i, arg in enumerate(sys.argv[1:], start=1):
         if arg == "--model" and i + 1 < len(sys.argv):

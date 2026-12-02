@@ -1,0 +1,685 @@
+"""Loads the real windows/qml/Service.qml headless with a fake worker.
+
+Covers the Windows-specific wiring around the shared logic: worker
+lifecycle, capture gating from the Win32 context probe, persistence through
+host, and tray/CLI commands.
+"""
+
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from unittest import mock
+
+import _util
+
+GOOD_BASELINE = {"shoulderWidth": 0.3, "headToShoulderRatio": 0.5, "neckLengthNorm": 0.4, "noseY": 0.3, "shoulderMidY": 0.5}
+
+if _util.HAVE_QT:
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import (
+        Property,
+        QCoreApplication,
+        QEvent,
+        QEventLoop,
+        QObject,
+        QTimer,
+        QUrl,
+        Signal,
+        Slot,
+        qInstallMessageHandler,
+    )
+    from PySide6.QtQml import QQmlApplicationEngine
+
+    from better_posture_win import paths, platform_win
+    from better_posture_win.backend import ContextProbe, Host
+
+    class FakeWorker(QObject):
+        lineRead = Signal(str)
+        exited = Signal(int)
+        runningChanged = Signal()
+
+        def __init__(self):
+            super().__init__()
+            self._running = False
+            self.starts = 0
+            self.sent = []
+
+        def _get_running(self):
+            return self._running
+
+        running = Property(bool, _get_running, notify=runningChanged)
+
+        @Slot()
+        def start(self):
+            self.starts += 1
+            self._running = True
+            self.runningChanged.emit()
+
+        @Slot(str)
+        def write(self, line):
+            self.sent.append(json.loads(line))
+
+        @Slot()
+        def stop(self):
+            self.crash(0)
+
+        def crash(self, code):
+            self._running = False
+            self.runningChanged.emit()
+            self.exited.emit(code)
+
+        def emit_msg(self, msg):
+            self.lineRead.emit(json.dumps(msg))
+
+        def last(self, cmd):
+            for m in reversed(self.sent):
+                if m.get("cmd") == cmd:
+                    return m
+            return None
+
+
+@unittest.skipUnless(_util.HAVE_QT, "PySide6 not installed")
+class ServiceQmlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _util.qt_app()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        state = os.path.join(self.tmp.name, "state")
+        config = os.path.join(self.tmp.name, "config")
+        # Never touch the user's real data (on Windows: %LOCALAPPDATA%, %APPDATA%),
+        # and don't depend on the real desktop: sensors are stubbed, while the
+        # real ContextProbe -> Service.qml wiring is exercised.
+        self.locked = False
+        for patcher in (
+            mock.patch.object(paths, "state_dir", return_value=state),
+            mock.patch.object(paths, "config_dir", return_value=config),
+            mock.patch.object(platform_win, "lock_state", side_effect=lambda: self.locked),
+            mock.patch.object(platform_win, "idle_seconds", return_value=0.0),
+            mock.patch.object(platform_win, "fullscreen_active", return_value=False),
+            mock.patch.object(platform_win, "recording_active", return_value=False),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        self.qml_messages = []
+
+        def handler(mode, context, message):
+            self.qml_messages.append(message)
+
+        qInstallMessageHandler(handler)
+        self.addCleanup(qInstallMessageHandler, None)
+
+        self.host = Host()
+        self.worker = FakeWorker()
+        self.context = ContextProbe()
+
+    def load(self):
+        self.engine = QQmlApplicationEngine()
+        ctx = self.engine.rootContext()
+        ctx.setContextProperty("host", self.host)
+        ctx.setContextProperty("worker", self.worker)
+        ctx.setContextProperty("context", self.context)
+        self.engine.load(QUrl.fromLocalFile(os.path.join(paths.qml_dir(), "Service.qml")))
+        roots = self.engine.rootObjects()
+        self.assertTrue(roots, "Service.qml failed to load: %s" % self.qml_messages)
+        self.root = roots[0]
+        self.addCleanup(self.destroy_engine)
+        self.spin(50)
+        return self.root
+
+    def destroy_engine(self):
+        # Before the context objects go away, so no binding sees them as null.
+        if getattr(self, "engine", None) is None:
+            return
+        self.root = None
+        self.engine.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.engine = None
+
+    def spin(self, ms):
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+
+    def command(self, cmd, arg=""):
+        out = []
+        self.host.dispatch(cmd, arg, out.append)
+        return out[0]
+
+    def probe(self):
+        """Run one context probe (background thread) and deliver its results."""
+        self.root.startContextProbe()
+        deadline = time.monotonic() + 5
+        while self.context.busy() and time.monotonic() < deadline:
+            self.spin(5)
+        self.spin(20)
+
+    def ready(self):
+        self.worker.emit_msg({"type": "ready", "cameras": [{"device": "dshow:0", "name": "Cam"}], "model": "m"})
+
+    # ---- tests
+
+    def test_loads_cleanly_and_starts_worker(self):
+        self.load()
+        errors = [m for m in self.qml_messages if "rror" in m or "TypeError" in m or "ReferenceError" in m]
+        self.assertEqual(errors, [])
+        self.assertEqual(self.worker.starts, 1)
+
+    def test_unlocked_probe_grants_capture_lease(self):
+        self.load()
+        self.ready()
+        self.probe()
+        cfg = self.worker.last("configure")
+        self.assertIsNotNone(cfg)
+        self.assertIs(cfg["captureAllowed"], True)
+        self.assertGreater(cfg["captureUntilMs"], time.time() * 1000)
+        self.assertIsNotNone(self.worker.last("renew_capture"))
+
+    def test_unknown_lock_state_fails_closed(self):
+        self.locked = None
+        self.load()
+        self.ready()
+        self.probe()
+        cfg = self.worker.last("configure")
+        self.assertIs(cfg["captureAllowed"], False)
+        self.assertEqual(self.root.property("effectiveStatus"), "contextUnknown")
+
+    def test_lock_is_applied_before_the_slow_checks(self):
+        self.load()
+        self.ready()
+        self.probe()
+        seen = []
+
+        def recording_check():  # runs on the probe thread
+            # The UI thread is free meanwhile, so the revocation lands while
+            # this slow check is still running.
+            deadline = time.monotonic() + 3
+            while self.worker.last("configure")["captureAllowed"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            seen.append(self.worker.last("configure")["captureAllowed"])
+            return False
+
+        self.locked = True
+        with mock.patch.object(platform_win, "recording_active", side_effect=recording_check):
+            self.probe()
+        self.assertEqual(seen, [False])  # revocation already sent when the scan runs
+
+    def test_locking_revokes_capture(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.assertIs(self.worker.last("configure")["captureAllowed"], True)
+        self.locked = True
+        self.probe()
+        cfg = self.worker.last("configure")
+        self.assertIs(cfg["captureAllowed"], False)
+        self.assertEqual(self.root.property("effectiveStatus"), "locked")
+
+    def test_quick_calibrate_uses_the_requested_mode(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.assertEqual(self.command("quickCalibrate", "standing"), "quickCalibrating:standing")
+        self.assertEqual(self.worker.last("start_calibration")["mode"], "standing")
+        self.assertTrue(self.command("quickCalibrate", "seated").startswith("rejected:"))  # one at a time
+        self.assertTrue(self.command("quickCalibrate", "standng").startswith("error"))
+
+    def test_quick_calibrate_outcome_is_reported_to_the_user(self):
+        notices = []
+        self.host.attach_notice_receiver(lambda ok, msg: notices.append((ok, msg)))
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        def last_calibration():
+            return json.loads(self.command("status"))["context"]["lastCalibration"]
+
+        self.command("quickCalibrate", "seated")
+        self.assertEqual(last_calibration()["state"], "capturing")
+        self.worker.emit_msg({"type": "calibration_failed", "mode": "seated", "reason": "Not enough clear frames"})
+        self.assertEqual(notices, [(False, "Not enough clear frames")])
+        self.assertEqual((last_calibration()["state"], last_calibration()["message"]), ("failed", "Not enough clear frames"))
+        self.command("quickCalibrate", "seated")
+        self.worker.emit_msg({"type": "calibration_saved", "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
+        self.spin(20)
+        self.assertEqual(len(notices), 2)
+        self.assertTrue(notices[1][0])
+        self.assertEqual((last_calibration()["state"], last_calibration()["mode"]), ("saved", "seated"))
+
+    def test_reminders_reach_the_user_without_a_pill_window(self):
+        notices = []
+        self.host.attach_notice_receiver(lambda ok, msg: notices.append(msg))
+        self.load()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.root.triggerPill({"type": "pill", "kind": "hydration", "durationSec": 6})
+        self.assertEqual(len(notices), 1)
+        self.assertIn("—", notices[0])
+
+    def test_resume_reports_the_effective_status(self):
+        self.locked = True
+        self.load()
+        self.probe()
+        self.assertEqual(self.command("resume"), "locked")
+
+    def test_idle_session_is_known_before_the_worker_starts(self):
+        with mock.patch.object(platform_win, "idle_seconds", return_value=10_000.0):
+            self.load()
+        self.assertIs(self.root.property("isUserIdle"), True)
+
+    def test_wake_prompt_reaches_the_user(self):
+        notices = []
+        self.host.attach_notice_receiver(lambda ok, msg: notices.append(msg))
+        self.load()
+        self.root.findChild  # noqa: B018 (root exists)
+        self.root.setProperty("pendingWakePrompt", True)
+        self.root.setProperty("baselines", {"seated": GOOD_BASELINE})
+        self.probe()
+        self.ready()
+        now = time.time()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.worker.emit_msg({"type": "frame", "ts": now, "sentAt": now, "present": True, "framingOk": True,
+                              "mode": "seated", "calibrated": True})
+        self.root.maybeShowWakePrompt()
+        self.assertTrue(any("Calibrate now" in n for n in notices), notices)
+
+    def test_stretch_rejected_while_suppressed(self):
+        self.load()
+        self.command("pause")
+        self.assertTrue(self.command("stretch").startswith("rejected:"))
+
+    def test_quick_calibrate_rejected_when_detector_not_ready(self):
+        self.load()
+        self.assertTrue(self.command("quickCalibrate").startswith("rejected:"))
+
+    def test_commands_without_ui_are_not_acknowledged(self):
+        self.load()
+        for cmd in ("calibrate", "show", "testGlow", "testEye", "testWakePrompt"):
+            self.assertTrue(self.command(cmd, "seated").startswith("error"), cmd)
+        self.assertFalse(self.root.property("calibrationOpen"))
+
+    def test_status_and_pause_commands(self):
+        self.load()
+        self.ready()
+        status = json.loads(self.command("status"))
+        self.assertIn("status", status)
+        self.assertEqual(status["context"]["workerStatus"], "starting")
+        self.assertEqual(self.command("pause"), "paused")
+        self.assertIs(self.worker.last("configure")["paused"], True)
+        self.assertEqual(self.command("snooze", "tomorrow"), "snoozed:tomorrow")
+        self.assertEqual(self.command("mode", "standing"), "standing")
+        self.assertTrue(self.command("bogus").startswith("error"))
+        for bad in ("standng", ""):
+            self.assertTrue(self.command("mode", bad).startswith("error"), bad)
+        self.assertEqual(self.root.property("postureMode"), "standing")
+        for bad in ("1e309", "-5", "abc", "20000", "0.5"):
+            self.assertTrue(self.command("snooze", bad).startswith("error"), bad)
+        self.assertEqual(self.command("snooze"), "snoozed:15m")
+
+    def test_saved_baseline_is_persisted(self):
+        self.load()
+        self.ready()
+        self.worker.emit_msg({"type": "calibration_saved", "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
+        self.spin(20)
+        path = os.path.join(paths.state_dir(), "baselines.json")
+        with open(path) as fh:
+            self.assertEqual(json.load(fh), {"seated": GOOD_BASELINE})
+        self.assertIs(self.root.property("hasSeatedBaseline"), True)
+        # ...and it survives a restart as a usable calibration.
+        self.destroy_engine()
+        self.load()
+        self.assertIs(self.root.property("hasSeatedBaseline"), True)
+        self.ready()
+        self.probe()
+        self.assertEqual(self.worker.last("configure")["baselines"], {"seated": GOOD_BASELINE})
+
+    def test_persisted_state_and_settings_load_on_start(self):
+        from better_posture_win import store
+
+        store.write_json_atomic(os.path.join(paths.state_dir(), "baselines.json"), json.dumps({"seated": GOOD_BASELINE}))
+        store.write_json_atomic(os.path.join(paths.config_dir(), "settings.json"), '{"sensitivity": "strict"}')
+        self.load()
+        self.assertIs(self.root.property("hasSeatedBaseline"), True)
+        self.ready()
+        self.assertEqual(self.worker.last("configure")["sensitivity"], "strict")
+
+    def test_unreadable_stats_are_never_overwritten(self):
+        from better_posture_win import store
+
+        path = os.path.join(paths.state_dir(), "stats.json")
+        store.write_json_atomic(path, '{"days": {"2026-01-01": {"seatedSec": 1}}}')
+        real_checked = store.read_json_checked
+        with mock.patch.object(store, "read_json_checked",
+                               side_effect=lambda p: ("error", None) if p == path else real_checked(p)):
+            self.load()
+        self.root.saveStats()
+        with open(path) as fh:
+            self.assertIn("2026-01-01", fh.read())
+
+    def test_one_undecodable_file_does_not_discard_the_other(self):
+        from better_posture_win import store
+
+        today = time.strftime("%Y-%m-%d")  # stats keep the last 7 days only
+        store.write_json_atomic(os.path.join(paths.state_dir(), "stats.json"), json.dumps({"days": {today: {"seatedSec": 60}}}))
+        with open(os.path.join(paths.state_dir(), "baselines.json"), "wb") as fh:
+            fh.write(b"\xff\xfe garbage")
+        self.load()
+        self.root.saveStats()
+        with open(os.path.join(paths.state_dir(), "stats.json")) as fh:
+            self.assertIn(today, fh.read())
+        self.assertTrue(os.path.exists(os.path.join(paths.state_dir(), "baselines.json.corrupt")))
+
+    def test_corrupt_stats_are_set_aside(self):
+        path = os.path.join(paths.state_dir(), "stats.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("{truncated")
+        self.load()
+        self.assertTrue(os.path.exists(path + ".corrupt"))
+        self.root.saveStats()
+        self.assertTrue(os.path.exists(path))
+
+    def test_unreadable_settings_start_paused_and_are_kept(self):
+        from better_posture_win import store
+
+        path = os.path.join(paths.config_dir(), "settings.json")
+        store.write_json_atomic(path, '{"enabled": false}')
+        notices = []
+        self.host.attach_notice_receiver(lambda ok, msg: notices.append((ok, msg)))
+        real_checked = store.read_json_checked
+        with mock.patch.object(store, "read_json_checked",
+                               side_effect=lambda p: ("error", None) if p == path else real_checked(p)):
+            self.load()
+        self.ready()
+        self.probe()
+        self.assertIs(self.worker.last("configure")["paused"], True)
+        self.assertEqual(self.root.property("effectiveStatus"), "paused")
+        self.assertFalse(notices[0][0])
+        self.assertFalse(self.host.saveSettings('{"enabled": true}'))
+        with open(path) as fh:
+            self.assertIn("false", fh.read())
+
+    def test_corrupt_settings_stay_paused_across_launches_until_resumed(self):
+        path = os.path.join(paths.config_dir(), "settings.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write('{"enabled": fal')
+        for _launch in range(2):
+            self.load()
+            self.assertEqual(self.root.property("effectiveStatus"), "paused")
+            self.destroy_engine()
+        self.assertTrue(os.path.exists(path + ".corrupt"))
+        self.load()
+        self.assertEqual(self.command("resume"), self.root.property("effectiveStatus"))
+        with open(path) as fh:
+            self.assertIn('"enabled"', fh.read())  # rewritten with valid settings
+        self.destroy_engine()
+        self.load()
+        self.assertFalse(self.root.property("manualPaused"))
+
+    def test_snooze_does_not_end_the_settings_recovery_pause(self):
+        path = os.path.join(paths.config_dir(), "settings.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("not json")
+        self.load()
+        self.ready()
+        self.probe()
+        self.command("snooze", "1")
+        self.root.setProperty("snoozeUntilMs", 1)  # snooze expired
+        self.spin(20)
+        self.assertEqual(self.root.property("effectiveStatus"), "paused")
+        self.assertIs(self.worker.last("configure")["paused"], True)
+        self.command("toggle")  # explicit resume
+        self.assertIs(self.worker.last("configure")["paused"], False)
+
+    def test_non_boolean_enabled_is_treated_as_unreadable(self):
+        from better_posture_win import store
+
+        store.write_json_atomic(os.path.join(paths.config_dir(), "settings.json"), '{"enabled": "false"}')
+        self.load()
+        self.ready()
+        self.probe()
+        self.assertEqual(self.root.property("effectiveStatus"), "paused")
+        self.assertIs(self.worker.last("configure")["paused"], True)
+
+    def test_quick_calibration_rejected_while_settings_recovery_pending(self):
+        path = os.path.join(paths.config_dir(), "settings.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("not json")
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.assertTrue(self.command("quickCalibrate").startswith("rejected:"))
+        self.assertEqual(self.root.property("effectiveStatus"), "paused")
+
+    def test_resume_rereads_settings_once_readable_again(self):
+        from better_posture_win import store
+
+        path = os.path.join(paths.config_dir(), "settings.json")
+        store.write_json_atomic(path, '{"enabled": true, "idlePauseSeconds": 777}')
+        notices = []
+        self.host.attach_notice_receiver(lambda ok, msg: notices.append(msg))
+        real_checked = store.read_json_checked
+        unreadable = [True]
+        with mock.patch.object(store, "read_json_checked",
+                               side_effect=lambda p: ("error", None) if (p == path and unreadable[0]) else real_checked(p)):
+            self.load()
+            self.ready()
+            self.probe()
+            # still unreadable: stays paused, CLI gets an error, user told why
+            self.assertTrue(self.command("resume").startswith("error:"))
+            self.assertTrue(self.command("toggle").startswith("error:"))
+            self.assertEqual(self.root.property("effectiveStatus"), "paused")
+            self.assertIn("still cannot be read", notices[-1])
+            unreadable[0] = False
+            self.command("resume")
+        self.assertIs(self.worker.last("configure")["paused"], False)
+        self.assertEqual(self.root.property("settings").toVariant().get("idlePauseSeconds"), 777)
+        with open(path) as fh:
+            self.assertIn("777", fh.read())
+
+    def test_failed_stats_save_is_reported_once_and_fails_mark_break(self):
+        notices = []
+        self.host.attach_notice_receiver(lambda ok, msg: notices.append(msg))
+        self.load()
+        self.host._write_blocked.add("stats")  # every stats write now fails
+        self.assertTrue(self.command("markBreak").startswith("error:"))
+        self.root.saveStats()
+        self.assertEqual(sum("could not be saved" in n for n in notices), 1)
+        self.host._write_blocked.discard("stats")
+        self.assertEqual(self.command("markBreak"), "ok")
+
+    def test_snoozing_from_pause_never_unpauses_the_camera(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.command("pause")
+        for arg in ("5", "tomorrow"):
+            self.command("pause")
+            before = len(self.worker.sent)
+            self.command("snooze", arg)
+            configs = [m for m in self.worker.sent[before:] if m.get("cmd") == "configure"]
+            self.assertTrue(configs)
+            self.assertTrue(all(c["paused"] for c in configs), configs)
+
+    def test_startup_notices_wait_for_the_tray(self):
+        path = os.path.join(paths.config_dir(), "settings.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("not json")
+        self.load()  # notice raised during load, before any receiver
+        notices = []
+        self.host.attach_notice_receiver(lambda ok, msg: notices.append(msg))
+        self.assertEqual(len(notices), 1)
+        self.assertIn("paused", notices[0])
+
+    def test_missing_settings_use_defaults(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.assertIs(self.worker.last("configure")["paused"], False)
+
+    def test_crashing_worker_is_restarted_with_backoff(self):
+        self.load()
+        self.ready()
+        self.worker.crash(75)
+        self.assertEqual(self.root.property("workerStatus"), "error")
+        self.assertIn("retrying", self.root.property("workerDetail"))
+        self.spin(2300)
+        self.assertEqual(self.worker.starts, 2)
+
+    def test_missing_dependencies_are_reported(self):
+        self.load()
+        self.worker.emit_msg({"type": "missing_deps", "missing": ["onnxruntime"]})
+        self.assertEqual(self.root.property("effectiveStatus"), "missingDeps")
+        self.assertEqual(self.root.property("statusLabel"), "Setup required")
+
+    def test_reports_starting_until_the_detector_reports(self):
+        from better_posture_win import store
+
+        store.write_json_atomic(os.path.join(paths.state_dir(), "baselines.json"), json.dumps({"seated": GOOD_BASELINE}))
+        self.load()
+        self.ready()
+        self.probe()
+        self.assertEqual(self.root.property("effectiveStatus"), "starting")
+        self.worker.emit_msg({"type": "status", "status": "running"})  # camera open, no frame yet
+        self.assertEqual(self.root.property("effectiveStatus"), "starting")
+        now = time.time()
+        self.worker.emit_msg({"type": "frame", "ts": now, "sentAt": now, "present": True, "framingOk": True,
+                              "mode": "seated", "calibrated": True})
+        # Now the frame-derived posture stage is reported.
+        self.assertEqual(self.root.property("effectiveStatus"), self.root.property("postureStage"))
+        self.assertNotEqual(self.root.property("effectiveStatus"), "starting")
+        # Frames stop: the posture expires instead of lingering.
+        self.root.setProperty("_lastFrameMs", time.time() * 1000 - 60000)
+        self.spin(1200)
+        self.assertEqual(self.root.property("effectiveStatus"), "starting")
+
+    def test_stale_frame_does_not_restore_monitoring(self):
+        self.load()
+        self.ready()
+        self.worker.emit_msg({"type": "status", "status": "camera_busy", "detail": "Zoom"})
+        old = time.time() - 30
+        self.worker.emit_msg({"type": "frame", "ts": old, "sentAt": old, "present": True, "framingOk": True,
+                              "mode": "seated", "calibrated": False})
+        self.assertEqual(self.root.property("workerStatus"), "camera_busy")
+
+    def test_calibration_rejected_while_detector_restarts(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.root.setProperty("_workerStopRequested", True)  # retry sent, exit not delivered yet
+        self.assertTrue(self.command("quickCalibrate").startswith("rejected:"))
+
+    def test_saved_calibration_clears_the_wake_prompt(self):
+        self.load()
+        self.assertIs(self.root.property("pendingWakePrompt"), True)
+        self.ready()
+        self.worker.emit_msg({"type": "calibration_saved", "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
+        self.spin(20)
+        self.assertIs(self.root.property("pendingWakePrompt"), False)
+
+    def test_worker_pause_is_not_reported_as_good_posture(self):
+        from better_posture_win import store
+
+        store.write_json_atomic(os.path.join(paths.state_dir(), "baselines.json"), json.dumps({"seated": GOOD_BASELINE}))
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "paused"})
+        self.assertEqual(self.root.property("effectiveStatus"), "starting")
+
+    def test_failed_idle_probe_keeps_an_idle_pause(self):
+        from better_posture_win import platform_win
+
+        with mock.patch.object(platform_win, "idle_seconds", return_value=3600):
+            self.load()
+            self.root.updateIdle()
+        self.assertTrue(self.root.property("isUserIdle"))
+        with mock.patch.object(platform_win, "idle_seconds", return_value=None):
+            self.root.updateIdle()
+        self.assertTrue(self.root.property("isUserIdle"))
+        with mock.patch.object(platform_win, "idle_seconds", return_value=1):
+            self.root.updateIdle()
+        self.assertFalse(self.root.property("isUserIdle"))
+
+    def test_missing_packages_are_reported(self):
+        self.load()
+        self.worker.emit_msg({"type": "missing_deps", "missing": ["onnxruntime"]})
+        self.assertEqual(self.root.property("missingPackagesText"), "onnxruntime")
+        status = json.loads(self.command("status"))
+        self.assertEqual(status["context"]["missingPackages"], ["onnxruntime"])
+
+    def test_stale_observation_stops_crediting_sitting_time(self):
+        self.load()
+        self.ready()
+        self.probe()
+        now = time.time()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.worker.emit_msg({"type": "frame", "ts": now, "sentAt": now, "present": True, "framingOk": True,
+                              "mode": "seated", "calibrated": False})
+        self.root.setProperty("_lastFrameMs", time.time() * 1000 - 60000)  # worker stalled a minute ago
+        before = self.root.property("sittingStreakSec")
+        self.spin(2300)
+        self.assertEqual(self.root.property("sittingStreakSec"), before)
+
+    def test_damaged_baseline_reads_as_uncalibrated(self):
+        from better_posture_win import store
+
+        store.write_json_atomic(os.path.join(paths.state_dir(), "baselines.json"),
+                                json.dumps({"seated": dict(GOOD_BASELINE, eyeRollDeg=None), "standing": GOOD_BASELINE}))
+        self.load()
+        self.assertFalse(self.root.property("hasSeatedBaseline"))
+        self.assertTrue(self.root.property("hasStandingBaseline"))
+
+    def test_failed_recorder_scan_keeps_recording_suppression(self):
+        self.load()
+        self.assertTrue(self.root.property("settings").toVariant().get("suppressRecording"))  # default on
+        answers = iter([True, None, False])
+        with mock.patch.object(platform_win, "recording_active", side_effect=lambda: next(answers)):
+            self.probe()
+            self.assertTrue(self.root.property("isRecording"))
+            self.probe()  # scan failed: still recording
+            self.assertTrue(self.root.property("isRecording"))
+            self.probe()  # successful scan, no recorder
+            self.assertFalse(self.root.property("isRecording"))
+
+    def test_stalled_probe_does_not_block_commands(self):
+        self.load()
+        self.ready()
+        self.probe()
+        release = threading.Event()
+        with mock.patch.object(platform_win, "lock_state", side_effect=lambda: release.wait(5) and False):
+            self.root.startContextProbe()
+            started = time.monotonic()
+            self.assertEqual(self.command("pause"), "paused")  # answered while the probe hangs
+            self.assertLess(time.monotonic() - started, 1)
+            release.set()
+            while self.context.busy():
+                self.spin(5)
+
+    def test_frames_drive_the_posture_state(self):
+        self.load()
+        self.ready()
+        self.probe()
+        now = time.time()
+        self.worker.emit_msg({"type": "status", "status": "running", "device": "dshow:0"})
+        self.worker.emit_msg({"type": "frame", "ts": now, "sentAt": now, "present": True, "framingOk": True,
+                              "mode": "seated", "calibrated": False})
+        self.assertEqual(self.root.property("workerStatus"), "running")
+        self.assertIs(self.root.property("userPresent"), True)
+
+
+if __name__ == "__main__":
+    unittest.main()

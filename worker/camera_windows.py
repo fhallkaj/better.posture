@@ -245,8 +245,36 @@ def _toolhelp_api() -> Any:
     return types.SimpleNamespace(ctypes=ctypes, wintypes=wintypes, kernel32=kernel32, entry_type=PROCESSENTRY32W)
 
 
-def _process_snapshot(exclude_pids: Set[int]) -> Optional[ProcessSnapshot]:
-    """Snapshot of running processes other than exclude_pids, or None."""
+def host_chain(parents: Dict[int, int], own: int, host: Optional[int], max_hops: int = 3) -> Set[int]:
+    """Pids from our parent up to and including `host` when it is one of our
+    ancestors within max_hops (a venv's pythonw.exe redirector sits between
+    the tray and the worker); empty when it is not, so a stale or forged
+    host pid never excludes an unrelated process.
+    """
+    if not host:
+        return set()
+    chain: Set[int] = set()
+    pid = own
+    for _ in range(max_hops):
+        pid = parents.get(pid, 0)
+        if not pid or pid in chain or pid == own:
+            return set()
+        chain.add(pid)
+        if pid == host:
+            return chain
+    return set()
+
+
+def _announced_host_pid() -> Optional[int]:
+    """Pid of the better.posture tray app that started us (it never opens
+    the camera itself but may run the same executable)."""
+    host = os.environ.get("BETTER_POSTURE_HOST_PID", "")
+    return int(host) if host.isdigit() else None
+
+
+def _process_snapshot(exclude_pids: Set[int], host_pid: Optional[int] = None) -> Optional[ProcessSnapshot]:
+    """Snapshot of running processes other than exclude_pids (and our verified
+    host chain, see host_chain), or None."""
     try:
         api = _toolhelp_api()
     except Exception:
@@ -258,15 +286,17 @@ def _process_snapshot(exclude_pids: Set[int]) -> Optional[ProcessSnapshot]:
         snap = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
         if not snap or snap == ctypes.c_void_p(-1).value:
             return None
-        procs: List[Tuple[int, str]] = []
+        all_procs: List[Tuple[int, str]] = []
+        parents: Dict[int, int] = {}
         try:
             entry = api.entry_type()
             entry.dwSize = ctypes.sizeof(api.entry_type)
             ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
             while ok:
                 pid = int(entry.th32ProcessID)
-                if pid and pid not in exclude_pids:
-                    procs.append((pid, entry.szExeFile))
+                if pid:
+                    parents[pid] = int(entry.th32ParentProcessID)
+                    all_procs.append((pid, entry.szExeFile))
                 ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
             # Only a walk that reached the end is complete; a partial list
             # could hide the camera owner, so fall back to the registry.
@@ -274,6 +304,8 @@ def _process_snapshot(exclude_pids: Set[int]) -> Optional[ProcessSnapshot]:
                 return None
         finally:
             kernel32.CloseHandle(snap)
+        exclude = set(exclude_pids) | host_chain(parents, os.getpid(), host_pid)
+        procs = [p for p in all_procs if p[0] not in exclude]
 
         process_query_limited_information = 0x1000
 
@@ -356,10 +388,9 @@ def other_process_using_device(
     if snapshot is None:
         exclude = {os.getpid()}
         if getattr(sys, "frozen", False):
-            # Frozen build: the parent is our own tray app (same executable),
-            # which never opens the camera itself.
+            # Frozen build: the parent is our own tray app (same executable).
             exclude.add(os.getppid())
-        snapshot = _process_snapshot(exclude)
+        snapshot = _process_snapshot(exclude, _announced_host_pid())
     for app_id in desktop:
         if snapshot is None or snapshot.exe_running(app_id):
             return _friendly_name(app_id, False)

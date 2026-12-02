@@ -89,9 +89,22 @@ function pruneStats(statsStore, nowMs) {
   var cutoffKey = dateKeyFor(cutoffMs)
   var pruned = { days: {} }
   for (var k in statsStore.days) {
-    if (k >= cutoffKey && statsStore.days[k]) pruned.days[k] = statsStore.days[k]
+    if (k >= cutoffKey && statsStore.days[k] && typeof statsStore.days[k] === "object") {
+      pruned.days[k] = normalizeDay(statsStore.days[k])
+    }
   }
   return pruned
+}
+
+// Every counter present and a finite, non-negative number (a hand-edited or
+// partial stats file must not turn later increments into NaN).
+function normalizeDay(day) {
+  var out = emptyDay()
+  for (var key in out) {
+    var v = day[key]
+    if (typeof v === "number" && isFinite(v) && v >= 0) out[key] = v
+  }
+  return out
 }
 
 function goodPosturePercent(day) {
@@ -492,6 +505,35 @@ function computeGlowState(state, settings, suppressed) {
 }
 
 // Sanitize dynamic strings before passing to shared tooltips/notifications.
+// Fields the worker's evaluate_posture() needs (worker/metrics.py
+// REQUIRED_BASELINE_KEYS); the optional ones must be numbers when present.
+var BASELINE_REQUIRED_KEYS = ["shoulderWidth", "headToShoulderRatio", "neckLengthNorm", "noseY", "shoulderMidY"]
+var BASELINE_OPTIONAL_KEYS = ["eyeRollDeg", "shoulderTiltDeg"]
+
+// Only the posture modes whose stored baseline is usable. The worker drops
+// the others, so the host must not report them as calibrated either.
+function validBaselines(raw) {
+  var out = {}
+  if (!raw || typeof raw !== "object") return out
+  var modes = ["seated", "standing"]
+  for (var i = 0; i < modes.length; i++) {
+    var b = raw[modes[i]]
+    if (!b || typeof b !== "object" || Array.isArray(b)) continue
+    var ok = true
+    for (var j = 0; j < BASELINE_REQUIRED_KEYS.length && ok; j++) {
+      var v = b[BASELINE_REQUIRED_KEYS[j]]
+      ok = typeof v === "number" && isFinite(v)
+    }
+    for (var k = 0; k < BASELINE_OPTIONAL_KEYS.length && ok; k++) {
+      if (!(BASELINE_OPTIONAL_KEYS[k] in b)) continue
+      var o = b[BASELINE_OPTIONAL_KEYS[k]]
+      ok = typeof o === "number" && isFinite(o)
+    }
+    if (ok) out[modes[i]] = b
+  }
+  return out
+}
+
 function sanitizeText(raw, maxLen) {
   var s = String(raw === undefined || raw === null ? "" : raw)
   s = s.replace(/[<>]/g, "").replace(/[\x00-\x1f\x7f]/g, " ").trim()
@@ -514,6 +556,7 @@ if (typeof module !== "undefined" && module.exports) {
     markBreakTaken: markBreakTaken,
     startStretch: startStretch,
     computeGlowState: computeGlowState,
+    validBaselines: validBaselines,
     sanitizeText: sanitizeText
   }
 }

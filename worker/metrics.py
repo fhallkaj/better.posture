@@ -298,6 +298,30 @@ def smooth_features(
     return smoothed
 
 
+# Fields evaluate_posture() reads unconditionally from a baseline.
+REQUIRED_BASELINE_KEYS = ("shoulderWidth", "headToShoulderRatio", "neckLengthNorm", "noseY", "shoulderMidY")
+# Read with a default when absent, but must be numbers when present.
+OPTIONAL_BASELINE_KEYS = ("eyeRollDeg", "shoulderTiltDeg")
+
+
+def valid_baseline(baseline: Any) -> bool:
+    """True when a stored baseline has every required field as a finite number."""
+    if not isinstance(baseline, dict):
+        return False
+    for k in REQUIRED_BASELINE_KEYS + OPTIONAL_BASELINE_KEYS:
+        if k not in baseline and k in OPTIONAL_BASELINE_KEYS:
+            continue  # older baselines predate these
+        v = baseline.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+        try:
+            if not math.isfinite(v):
+                return False
+        except OverflowError:  # an int too large for a float
+            return False
+    return True
+
+
 def evaluate_posture(
     features: Dict[str, Any],
     baseline: Dict[str, float],
