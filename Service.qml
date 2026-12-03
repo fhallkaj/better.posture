@@ -649,16 +649,26 @@ Item {
   function handleLockLine(rawLine) {
     // Any other record, including a blank one, poisons the run.
     var parts = String(rawLine || "").trim().split(/\s+/)
-    if (parts[0] === "LOCK" && parts[1] === "1") {
-      // Locked: revoking is always safe, so apply it at once.
-      isLocked = true
-    }
     // Strict format: "LOCK 0|1 <epoch ms>" and nothing else on stdout.
     var wellFormed = parts.length === 3 && parts[0] === "LOCK"
       && (parts[1] === "0" || parts[1] === "1") && /^[0-9]{10,16}$/.test(parts[2])
     if (_pendingLock === null && !_lockProbePoisoned && wellFormed) {
       var observedMs = Number(parts[2])
       _pendingLock = { locked: parts[1] === "1", observedMs: observedMs }
+      // A valid, fresh "locked" result is applied at once (revoking is always
+      // safe). A malformed or stale one only fails the run closed below and
+      // at exit, so it can't mark the user away on a bad reading.
+      var ageMs = Date.now() - observedMs
+      if (_pendingLock.locked) {
+        if (ageMs >= -1000 && ageMs <= contextMaxResultAgeMs) {
+          isLocked = true
+        } else {
+          // Stale "locked": revoke now, but as unknown rather than away.
+          _pendingLock = null
+          _lockProbePoisoned = true
+          markContextProbeFailed()
+        }
+      }
     } else {
       _pendingLock = null
       _lockProbePoisoned = true
