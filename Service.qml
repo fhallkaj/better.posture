@@ -73,12 +73,15 @@ Item {
   // Context probe health. Fails closed: until a probe has succeeded recently,
   // the camera is paused, so a hung/failed probe can never leave capture
   // running while the screen is locked.
-  readonly property int contextProbeDeadlineMs: 10000
+  readonly property int contextProbeDeadlineMs: 6000
   readonly property int contextStaleMs: 12000
   readonly property int contextMaxResultAgeMs: 3000
   property bool contextHealthy: false
   property double lastContextOkMs: 0
   property bool _contextProbeGotResult: false
+  // Results of the probe in flight. Nothing that grants capture is applied
+  // until the whole probe has exited successfully (see contextProbe.onExited).
+  property var _pendingLock: null       // { locked, observedMs }
 
   // Calibration & live preview bridge
   property bool calibrationOpen: false
@@ -583,8 +586,10 @@ Item {
   function startContextProbe() {
     if (contextProbe.running) return
     _contextProbeGotResult = false
+    _pendingLock = null
     contextProbe.running = true
     contextProbeDeadline.restart()
+    if (!overlayProbe.running) overlayProbe.running = true
   }
 
   // Capture grants expire a fixed time after the last verified unlock.
@@ -594,26 +599,25 @@ Item {
     return lastContextOkMs + captureLeaseMs
   }
 
+  // Fail closed and actively revoke: the worker drops any lease it holds
+  // (captureAllowed=false), even if contextHealthy was already false.
   function markContextProbeFailed() {
     contextHealthy = false
+    sendWorkerConfig()
   }
 
   function handleContextLine(rawLine) {
     var parts = String(rawLine || "").trim().split(/\s+/)
     if (parts[0] === "LOCK") {
-      // Anchor freshness to when the probe observed the lock state, not when
-      // we read the line; a result delayed by a stall/suspend is rejected.
       var observedMs = Number(parts[2])
-      var ageMs = Date.now() - observedMs
-      if ((parts[1] === "0" || parts[1] === "1") && isFinite(observedMs) && ageMs >= -1000 && ageMs <= contextMaxResultAgeMs) {
-        _contextProbeGotResult = true
-        isLocked = parts[1] === "1"
-        lastContextOkMs = observedMs
-        contextHealthy = true
-        // Renew the worker's capture lease only on a verified-unlocked probe,
-        // anchored at this probe's time rather than at delivery.
-        if (captureAllowed) sendWorkerCommand({ cmd: "renew_capture", captureUntilMs: captureUntilMs() })
+      if (parts[1] === "1") {
+        // Locked: revoking is always safe, so apply it at once.
+        isLocked = true
+      }
+      if ((parts[1] === "0" || parts[1] === "1") && isFinite(observedMs)) {
+        _pendingLock = { locked: parts[1] === "1", observedMs: observedMs }
       } else {
+        _pendingLock = null
         markContextProbeFailed()
       }
     } else if (parts[0] === "CTX" && parts.length >= 3) {
@@ -621,6 +625,32 @@ Item {
       isFullscreen = parts[1] === "1"
       isRecording = parts[2] === "1"
     }
+  }
+
+  // Called once the lock probe has exited. Capture is granted/renewed only when
+  // it succeeded (exit 0 with a well-formed lock line) and the observation is
+  // still fresh; anything else fails closed and revokes.
+  function finishContextProbe(exitCode) {
+    var lock = _pendingLock
+    _pendingLock = null
+    // Anchor freshness to when the probe observed the lock state, not when
+    // the probe finished; a result delayed by a stall/suspend is rejected.
+    var ageMs = lock ? Date.now() - lock.observedMs : Infinity
+    var ok = exitCode === 0 && lock !== null
+      && ageMs >= -1000 && ageMs <= contextMaxResultAgeMs
+    _contextProbeGotResult = ok
+    if (!ok) {
+      markContextProbeFailed()
+      return
+    }
+    // Timestamp first: the captureAllowed change below re-sends the config,
+    // whose lease is computed from lastContextOkMs.
+    lastContextOkMs = lock.observedMs
+    isLocked = lock.locked
+    contextHealthy = true
+    // Renew the worker's capture lease only on a verified-unlocked probe,
+    // anchored at this probe's observation time rather than at delivery.
+    if (captureAllowed) sendWorkerCommand({ cmd: "renew_capture", captureUntilMs: captureUntilMs() })
   }
 
   function checkContextStaleness(now) {
@@ -1007,23 +1037,39 @@ Item {
     }
   }
 
+  // Lock probe: the only check that can grant or renew camera capture. It
+  // has its own command and outer timeout, so slow optional checks can never
+  // delay it past the freshness limit. The reply must be exactly "true" or
+  // "false"; observedAtMs is taken *before* the query so any delay counts
+  // toward age. A locked/FAIL result revokes at once; capture is granted or
+  // renewed only after the probe exits 0 with a fresh "LOCK 0|1 <ms>" line.
   Process {
     id: contextProbe
     running: false
-    // Every external command has its own timeout, and the whole run is wrapped
-    // in an outer timeout (which kills the entire process group). A lock state
-    // that is unknown, times out, or is unparseable fails closed.
-    // The lock reply must be exactly "true" or "false"; anything else is FAIL.
-    // Line 1 ("LOCK 0|1 <observedAtMs>" or "LOCK FAIL") gates the camera;
-    // observedAtMs is taken *before* the query so any delay counts toward age. and is emitted as soon as the
-    // lock state is known. Line 2 ("CTX fs rec") only drives overlay
-    // suppression; its optional checks failing never pause the camera.
+    command: [
+      "timeout", "-k", "1", "4", "bash", "-lc",
+      "obs=$(date +%s%3N); " +
+      "lk=$(timeout -k 1 2 omarchy-shell lock isLocked 2>/dev/null) || lk=''; " +
+      "if [[ $lk == true ]]; then echo \"LOCK 1 $obs\"; elif [[ $lk == false ]]; then echo \"LOCK 0 $obs\"; else echo 'LOCK FAIL'; exit 1; fi"
+    ]
+    stdout: SplitParser {
+      onRead: function(line) { root.handleContextLine(line) }
+    }
+    onExited: function(exitCode) {
+      contextProbeDeadline.stop()
+      root.finishContextProbe(exitCode)
+    }
+  }
+
+  // Overlay probe: fullscreen / screen recording only drive overlay
+  // suppression and never affect camera gating. Every command has its own
+  // timeout and the whole run an outer one; failures just read as "no".
+  Process {
+    id: overlayProbe
+    running: false
     command: [
       "timeout", "-k", "1", "8", "bash", "-lc",
       "t() { timeout -k 1 2 \"$@\"; }; " +
-      "obs=$(date +%s%3N); " +
-      "lk=$(t omarchy-shell lock isLocked 2>/dev/null) || lk=''; " +
-      "if [[ $lk == true ]]; then echo \"LOCK 1 $obs\"; elif [[ $lk == false ]]; then echo \"LOCK 0 $obs\"; else echo 'LOCK FAIL'; fi; " +
       "fs=0; rec=0; " +
       "if command -v hyprctl >/dev/null 2>&1; then " +
       "  aw=$(t hyprctl activewindow -j 2>/dev/null) || aw=''; " +
@@ -1039,10 +1085,6 @@ Item {
     ]
     stdout: SplitParser {
       onRead: function(line) { root.handleContextLine(line) }
-    }
-    onExited: function(exitCode) {
-      contextProbeDeadline.stop()
-      if (!root._contextProbeGotResult) root.markContextProbeFailed()
     }
   }
 
