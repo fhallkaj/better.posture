@@ -89,8 +89,19 @@ Item {
   readonly property bool calibrationAutoReady: calibrationAutoArmed
     && !_autoCloseAfterPersist && !_baselinePersistPending && !pendingBaseline
     && !calibrationAutoCloseTimer.running && !autoCalCooldownTimer.running
+  // Recalibrate prompt: on boot, after waking from sleep, or when the camera
+  // setup has visibly moved (not on a plain unlock).
   property bool pendingWakePrompt: true
-  property double lockedSinceMs: 0
+  property bool pendingDriftPrompt: false     // setup moved; dropped if it moves back
+  property double _lastErgoTickMs: 0
+  property bool _lastFrameLookingAway: false   // latest frame, no hold delay
+  // Last time a frame showed the setup shifted, and whether the latest frame
+  // did. A queued drift prompt is shown only while the shift is current, and
+  // is dropped once no shifted frame has been seen for driftPromptExpiryMs
+  // (brief gaps keep it; 8 s observed back in place drops it via the model).
+  property double _lastShiftedFrameMs: 0
+  property bool _latestFrameShifted: false
+  readonly property int driftPromptExpiryMs: 15000
   signal calibrationRequested(string mode)
 
   // Live metrics & state snapshot (reactive properties for Panel.qml)
@@ -533,15 +544,24 @@ Item {
   }
 
   function maybeShowWakePrompt() {
-    if (!pendingWakePrompt) return
+    // A queued drift prompt expires once the shift hasn't been seen for a
+    // while (user left, camera paused, setup back in place).
+    if (pendingDriftPrompt && Date.now() - _lastShiftedFrameMs >= driftPromptExpiryMs) pendingDriftPrompt = false
+    if (!pendingWakePrompt && !pendingDriftPrompt) return
     if (!settings.recalibrateOnWake) {
       pendingWakePrompt = false
+      pendingDriftPrompt = false
       return
     }
     if (!hasActiveBaseline || shouldPauseCamera || overlaySuppressed || calibrationOpen || wakeOverlay.opened) return
-    if (!userPresent || workerStatus !== "running") return
+    if (!userPresent || _lastFrameLookingAway || postureStage === "elsewhere" || workerStatus !== "running") return
+    var why = pendingWakePrompt ? "wake" : "drift"
+    // A drift prompt needs the setup to still look moved right now.
+    if (why === "drift" && (!_latestFrameShifted || Date.now() - _lastShiftedFrameMs > 2000)) return
     pendingWakePrompt = false
-    wakeOverlay.showPrompt()
+    pendingDriftPrompt = false
+    if (why === "drift") Model.markDriftPromptShown(_state, Date.now())
+    wakeOverlay.showPrompt(why)
   }
 
   function retryWorker() {
@@ -840,6 +860,11 @@ Item {
       workerStatus = "running"        // only an accepted (fresh) frame restores monitoring
       _workerLastError = ""          // a good frame means any earlier error recovered
       framingOk = !!msg.framingOk
+      _lastFrameLookingAway = msg.lookingAway === true
+      _latestFrameShifted = msg.setupShifted === true
+      if (_latestFrameShifted) _lastShiftedFrameMs = now
+      // No evaluation while facing elsewhere: don't keep showing old readings.
+      if (_lastFrameLookingAway) liveMeters = ({})
       framingStaleTimer.restart()
       if (msg.preview && calibrationOpen) {
         previewFrameUrl = String(msg.preview)
@@ -868,23 +893,32 @@ Item {
         var events = Model.applyFrame(_state, msg, settings, dt, now)
         for (var i = 0; i < events.length; i++) {
           if (events[i].type === "pill") triggerPill(events[i])
-          else if (events[i].type === "mode_switched") sendWorkerConfig()
+          else if (events[i].type === "mode_switched") {
+            Model.resetSetupDrift(_state)
+            sendWorkerConfig()
+          }
+        }
+        if (Model.trackSetupDrift(_state, msg, now)) {
+          pendingDriftPrompt = true
+        } else if (pendingDriftPrompt && Model.setupBackInPlace(_state, now)) {
+          // Moved back before the prompt could be shown: nothing to recalibrate.
+          pendingDriftPrompt = false
         }
       }
       syncSnapshot()
     }
   }
 
-  onIsLockedChanged: {
-    if (isLocked) {
-      lockedSinceMs = Date.now()
-    } else if (lockedSinceMs > 0) {
-      // Prompt for quick recalibration if locked for >= 5 minutes (likely moved desk/lid)
-      if ((Date.now() - lockedSinceMs) >= 5 * 60 * 1000) {
-        pendingWakePrompt = true
-      }
-      lockedSinceMs = 0
-    }
+  // A new baseline fits the current setup: restart drift tracking from it.
+  onBaselinesChanged: {
+    Model.resetSetupDrift(_state)
+    pendingDriftPrompt = false
+  }
+  // Drift evidence and a queued drift prompt belong to the active baseline;
+  // any mode change (manual, automatic or after a capture) starts over.
+  onPostureModeChanged: {
+    Model.resetSetupDrift(_state)
+    pendingDriftPrompt = false
   }
 
   onCaptureAllowedChanged: sendWorkerConfig()
@@ -973,6 +1007,12 @@ Item {
     running: true
     onTriggered: {
       var now = Date.now()
+      // The 1 Hz timer doesn't run while the machine sleeps, so a long gap
+      // between ticks means we just woke from suspend.
+      if (root._lastErgoTickMs > 0 && now - root._lastErgoTickMs >= 60000) {
+        root.pendingWakePrompt = true
+      }
+      root._lastErgoTickMs = now
       root._clockMs = now
       root.updateIdle()
       root.checkContextStaleness(now)
@@ -990,7 +1030,6 @@ Item {
         if (events[i].type === "pill") root.triggerPill(events[i])
         else if (events[i].type === "break_completed") {
           root.saveStats()
-          if (events[i].source === "suspend") root.pendingWakePrompt = true
         }
       }
       root.syncSnapshot()

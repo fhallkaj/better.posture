@@ -10,9 +10,11 @@ QtObject {
   property string stage: "prompt"   // prompt | capturing | saved | error
   property string statusMessage: ""
 
-  // Wake/unlock prompt: no overlay window yet, so ask via the tray.
-  function showPrompt() {
-    host.notify(true, "Welcome back — hold your usual upright posture and choose “Calibrate now…” in the tray to refresh your baseline")
+  // Wake/drift prompt: no overlay window yet, so ask via the tray.
+  function showPrompt(why) {
+    host.notify(true, why === "drift"
+      ? "You seem to sit somewhere different from your calibration — sit upright and choose “Calibrate now…” in the tray to refresh your baseline"
+      : "Welcome back — hold your usual upright posture and choose “Calibrate now…” in the tray to refresh your baseline")
   }
 
   function startQuickCapture(mode) {
