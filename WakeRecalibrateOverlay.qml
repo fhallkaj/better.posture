@@ -24,6 +24,11 @@ Item {
   property string stage: "prompt"   // prompt | capturing | saved | error
   property string statusMessage: ""
   property string reason: "wake"   // wake | drift
+  // With both modes calibrated the active mode may be the wrong guess (a
+  // moved setup can keep auto-detection stuck in "seated" while standing),
+  // so the user picks which baseline to update instead.
+  readonly property bool pickMode: !!(service && service.baselines
+    && service.baselines.seated && service.baselines.standing)
 
   function showPrompt(why) {
     reason = why === "drift" ? "drift" : "wake"
@@ -34,12 +39,13 @@ Item {
     autoHideTimer.restart()
   }
 
-  function startQuickCapture() {
+  // Saving a baseline also makes its mode the active one.
+  function startQuickCapture(modeName) {
     if (!service) return
     autoHideTimer.stop()
     stage = "capturing"
     statusMessage = ""
-    service.quickCalibrate(service.postureMode)
+    service.quickCalibrate(modeName || service.postureMode)
   }
 
   function showResult(ok, msg) {
@@ -147,7 +153,8 @@ Item {
                     Commons.I18n.formatNumber(Math.max(1, Math.ceil(root.service ? root.service.calibrationRemainingSec : 2)))
                   )
                 : (root.statusMessage !== "" ? root.statusMessage
-                   : tr.t(root.reason === "drift" ? "wake.driftBody" : "wake.body"))
+                   : tr.t((root.reason === "drift" ? "wake.driftBody" : "wake.body")
+                          + (root.pickMode ? "PickMode" : "")))
               color: Qt.darker(Commons.Color.popups.text, 1.35)
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
@@ -162,7 +169,40 @@ Item {
           width: parent.width
           spacing: Style.space(8)
 
+          Repeater {
+            model: root.pickMode ? ["seated", "standing"] : []
+
+            Rectangle {
+              required property string modelData
+              readonly property bool current: root.service && root.service.postureMode === modelData
+              width: (parent.width - Style.space(16)) * 0.36
+              height: Style.space(30)
+              radius: Math.min(Style.space(6), Style.cornerRadius > 0 ? Style.cornerRadius : Style.space(5))
+              color: modeMouse.containsMouse
+                ? Qt.lighter(Commons.Color.accent, 1.08)
+                : (current ? Commons.Color.accent : Util.alpha(Commons.Color.accent, 0.55))
+
+              PlainText {
+                anchors.centerIn: parent
+                text: tr.t(modelData === "standing" ? "wake.recalibrateStanding" : "wake.recalibrateSeated")
+                color: Commons.Color.background
+                font.family: Style.font.family
+                font.bold: true
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              MouseArea {
+                id: modeMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.startQuickCapture(parent.modelData)
+              }
+            }
+          }
+
           Rectangle {
+            visible: !root.pickMode
             width: (parent.width - Style.space(8)) * 0.62
             height: Style.space(30)
             radius: Math.min(Style.space(6), Style.cornerRadius > 0 ? Style.cornerRadius : Style.space(5))
@@ -182,12 +222,12 @@ Item {
               anchors.fill: parent
               hoverEnabled: true
               cursorShape: Qt.PointingHandCursor
-              onClicked: root.startQuickCapture()
+              onClicked: root.startQuickCapture("")
             }
           }
 
           Rectangle {
-            width: (parent.width - Style.space(8)) * 0.38
+            width: root.pickMode ? (parent.width - Style.space(16)) * 0.28 : (parent.width - Style.space(8)) * 0.38
             height: Style.space(30)
             radius: Math.min(Style.space(6), Style.cornerRadius > 0 ? Style.cornerRadius : Style.space(5))
             color: skipMouse.containsMouse

@@ -1427,7 +1427,7 @@ Item {
       var blocked = root.quickCalibrateBlockedReason()
       if (blocked !== "") return "rejected:" + blocked
       wakeOverlay.showPrompt()
-      wakeOverlay.startQuickCapture()
+      wakeOverlay.startQuickCapture(m)
       return "quickCalibrating:" + m
     }
 

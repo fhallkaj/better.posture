@@ -365,4 +365,36 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(Model.setupBackInPlace(g, BASE_NOW + 10000), false, "unobserved time isn't recovery");
 }
 
-console.log("PostureModel.js tests passed (13 suites)");
+// 14. Glances interleaved with a shifted setup still add up to drift
+{
+  const f = (shifted) => ({ present: true, calibrated: true, setupShifted: shifted });
+  const away = { present: true, calibrated: true, lookingAway: true };
+  const s = Model.createState();
+  let fired = false;
+  // 2 s shifted, 1 s glance, repeated: 1 s per cycle is between two
+  // consecutive shifted frames, so 60 s of it accrue over ~180 s.
+  for (let t = 0; t < 300 && !fired; t += 3) {
+    fired = Model.trackSetupDrift(s, f(true), BASE_NOW + t * 1000) || fired;
+    fired = Model.trackSetupDrift(s, f(true), BASE_NOW + (t + 1) * 1000) || fired;
+    Model.trackSetupDrift(s, away, BASE_NOW + (t + 2) * 1000);
+  }
+  assert.equal(fired, true, "glances don't restart a drift episode");
+  // Alternating shifted and glance frames never have two consecutive shifted
+  // observations, so no amount of it adds up to drift.
+  const g = Model.createState();
+  let early = false;
+  for (let t = 0; t < 600; t += 2) {
+    early = Model.trackSetupDrift(g, f(true), BASE_NOW + t * 1000) || early;
+    Model.trackSetupDrift(g, away, BASE_NOW + (t + 1) * 1000);
+  }
+  assert.equal(early, false, "glance time doesn't count as shifted");
+  // A long glance (past the 15 s unobserved reset) keeps earlier shifted
+  // time but earns none itself.
+  const h = Model.createState();
+  for (let t = 0; t <= 59; t++) assert.equal(Model.trackSetupDrift(h, f(true), BASE_NOW + t * 1000), false);
+  for (let t = 60; t <= 80; t++) Model.trackSetupDrift(h, away, BASE_NOW + t * 1000);
+  assert.equal(Model.trackSetupDrift(h, f(true), BASE_NOW + 81000), false, "the glance isn't credited");
+  assert.equal(Model.trackSetupDrift(h, f(true), BASE_NOW + 82000), true, "time before the glance is kept");
+}
+
+console.log("PostureModel.js tests passed (14 suites)");
