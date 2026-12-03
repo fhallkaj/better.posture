@@ -68,10 +68,46 @@ omarchy-shell better.posture status              # JSON status & today's stats
 omarchy-shell better.posture.panel toggle        # Toggle the bar popup panel
 ```
 
+## Windows (preview)
+
+The same detector and coaching logic also ships as a standalone Windows tray app (`windows/`): the edge glow, break reminders, recalibrate prompt and the dashboard with guided calibration all work as on Omarchy. Windows 10/11, 64-bit.
+
+**Install from a build:** download the `better-posture-windows` artifact from a successful *Windows app* run on the `main` branch (Actions → Windows app → filter by branch `main`; artifacts of pull-request runs are unreviewed code, for testing only), or build it yourself (below). Unzip it anywhere and run `better-posture.exe`. To start it with Windows, put a shortcut to it in `shell:startup`.
+
+**Build it yourself** (Python 3.11+):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows\build.ps1   # -> windows\dist\better-posture\better-posture.exe
+```
+
+**Run from source:**
+
+```powershell
+py -m pip install -r windows\requirements.txt
+cd windows; py -m better_posture_win
+```
+
+**Using it:** left-click the tray icon for the dashboard; right-click for pause, snooze, mode, calibration and break actions. The same exe is also the CLI for the running app (run from its folder):
+
+```powershell
+.\better-posture.exe status              # JSON status & today's stats
+.\better-posture.exe toggle              # Pause / resume ("pause", "resume")
+.\better-posture.exe snooze 15           # Snooze for 15 minutes (or "tomorrow")
+.\better-posture.exe mode standing       # "seated" | "standing"
+.\better-posture.exe calibrate seated    # Open guided calibration
+.\better-posture.exe quickCalibrate      # 2-second hands-free recalibration
+.\better-posture.exe testGlow red        # Preview the glow ("amber" | "red" | "break_cyan" | "stretch_green")
+.\better-posture.exe help                # All commands
+```
+
+**Differences from Omarchy:** the glow and reminders appear on the primary screen; the camera pauses on lock, after the idle timeout and while another app uses the webcam; reminders are suppressed for fullscreen apps and known screen recorders (OBS, etc.).
+
+**Data:** calibration and stats in `%LOCALAPPDATA%\better.posture`, settings in `%APPDATA%\better.posture`. Same privacy guarantees as above: no network, no images on disk (ONNX Runtime's network usage telemetry is switched off before the runtime loads: `ORT_DISABLE_TELEMETRY=1`, and the app requires onnxruntime 1.32+, which honours it). To uninstall, quit from the tray, delete the app folder and those two folders.
+
 ## Development & Verification
 
 ```bash
-./scripts/verify.sh       # Manifest validation, ONNX checksum, Python & JS unit tests
+./scripts/verify.sh       # Manifest validation, ONNX checksum, Python & JS unit tests (+ Windows app tests)
 ./scripts/install-dev.sh  # Symlink-free sync into ~/.config/omarchy/plugins/better.posture
 ```
 

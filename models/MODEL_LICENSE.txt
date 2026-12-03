@@ -1,5 +1,5 @@
 Model: MoveNet SinglePose Lightning v4 (FP32 ONNX)
 Source: https://huggingface.co/Xenova/movenet-singlepose-lightning/blob/main/onnx/model.onnx
 Original Upstream Model: Google MoveNet SinglePose Lightning v4 (TensorFlow Hub)
-License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0; full text in LICENSE-APACHE-2.0.txt)
 Expected SHA-256: 1ad4f8d6c2f776a9967db3993c9ca740bc350104f9d37c151dc183fc29a464ad

@@ -147,12 +147,106 @@ _DEP_PACKAGES = {
 }
 
 
+# First ONNX Runtime verified to honour ORT_DISABLE_TELEMETRY set before import.
+ORT_MIN_WINDOWS = (1, 32)
+
+
+def _installed_onnxruntime_version() -> Optional[str]:
+    """The version of the onnxruntime package Python would import, without
+    importing it: read from that package's own __init__.py (so a second wheel
+    providing the same package, e.g. onnxruntime-gpu, can't mislead it), or
+    from metadata in the frozen app only, whose single bundled runtime has no
+    source file (the spec checks it at build time)."""
+    import importlib.util
+    import re
+
+    try:
+        spec = importlib.util.find_spec("onnxruntime")
+    except (ImportError, ValueError):
+        return None
+    if spec is None:
+        return None
+    origin = getattr(spec, "origin", None)
+    if origin and os.path.isfile(origin) and origin.endswith(".py"):
+        def literal(path: str) -> Optional[str]:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    m = re.search(r"^__version__\s*=\s*[\"']([^\"']+)[\"']", f.read(), re.M)
+            except OSError:
+                return None
+            return m.group(1) if m else None
+
+        # The package replaces its __init__ literal with the build's version
+        # (capi/build_and_package_info.py) when that exists; any disagreement
+        # between the two is unverifiable, so fail closed.
+        initial = literal(origin)
+        build_info = os.path.join(os.path.dirname(origin), "capi", "build_and_package_info.py")
+        if os.path.exists(build_info):
+            built = literal(build_info)
+            return built if built and built == initial else None
+        return initial
+    if not getattr(sys, "frozen", False):
+        return None  # bytecode-only or zipped package from source: unverifiable
+    try:
+        # Frozen: the build verified this metadata belongs to the one bundled runtime.
+        from importlib import metadata
+
+        return metadata.version("onnxruntime")
+    except Exception:
+        return None
+
+
+def _onnxruntime_honours_env_opt_out() -> bool:
+    import re
+
+    version = _installed_onnxruntime_version()
+    if not version:
+        return False
+
+    m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?(.*)$", version.strip())
+    if not m:
+        return False
+    release = (int(m.group(1)), int(m.group(2)))
+    if release != ORT_MIN_WINDOWS:
+        return release > ORT_MIN_WINDOWS
+    # Exactly the floor: its pre-releases (1.32.0rc1, 1.32.dev1) sort below it.
+    prerelease = re.match(r"[.\-_]?(a|b|c|rc|alpha|beta|pre|preview|dev)", m.group(4).lower())
+    return not (prerelease and int(m.group(3) or 0) == 0)
+
+
+def import_onnxruntime() -> Any:
+    """Import ONNX Runtime with its telemetry off.
+
+    The official Windows wheels emit usage telemetry events by default
+    (ONNX Runtime's Privacy.md); nothing here may leave the machine. The
+    environment switch must be set before the first import, since native
+    initialization can already send an event; the API call covers older
+    builds that only have that.
+    """
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    if sys.platform == "win32" and not _onnxruntime_honours_env_opt_out():
+        # An older runtime could send its initialization event on import.
+        raise ImportError("onnxruntime >= %s required" % ".".join(map(str, ORT_MIN_WINDOWS)))
+    import onnxruntime as ort
+
+    disable = getattr(ort, "disable_telemetry_events", None)
+    if callable(disable):
+        disable()
+    elif sys.platform == "win32":
+        # Windows builds are the ones that send it: no switch, no runtime.
+        raise ImportError("onnxruntime without disable_telemetry_events")
+    return ort
+
+
 def check_dependencies() -> Tuple[bool, List[str]]:
     missing: List[str] = []
     pick = 0 if sys.platform.startswith("linux") else 1
     for module, names in _DEP_PACKAGES.items():
         try:
-            __import__(module)
+            if module == "onnxruntime":
+                import_onnxruntime()
+            else:
+                __import__(module)
         except Exception:
             missing.append(names[pick])
     return len(missing) == 0, missing
@@ -163,8 +257,8 @@ class PoseEngine:
 
     def __init__(self, model_path: str) -> None:
         import cv2
-        import onnxruntime as ort
 
+        ort = import_onnxruntime()  # before any session exists
         cv2.setNumThreads(1)
 
         opts = ort.SessionOptions()

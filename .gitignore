@@ -3,3 +3,6 @@ __pycache__/
 .pytest_cache/
 *.bak
 .DS_Store
+windows/build/
+windows/dist/
+windows/.venv/

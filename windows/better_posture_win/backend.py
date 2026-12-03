@@ -128,7 +128,10 @@ class Host(QObject):
         # Windows terminals default to PowerShell: the call operator with a
         # single-quoted (literal, no $ expansion) path.
         launcher = "& '%s'" % exe.replace("'", "''")
-        packages = "onnxruntime opencv-python-headless numpy"
+        # The floor makes pip replace an older runtime (Windows rejects
+        # onnxruntime < 1.32, see the worker's telemetry opt-out) without
+        # upgrading packages that already work.
+        packages = "\"onnxruntime>=1.32\" opencv-python-headless numpy"
         if sys.platform == "win32":
             packages += " pygrabber"  # camera names for the camera picker
         return launcher + " -m pip install " + packages

@@ -115,6 +115,15 @@ def run_gui() -> int:
         QMessageBox.critical(None, "Posture", msg)
         return 1
 
+    # Before any child starts: the worker tree then dies with the app, even
+    # on a crash (Windows; a no-op elsewhere). Without a job (a Windows that
+    # refuses one) the worker still exits on its own once the app is gone:
+    # its stdin pipe closes and it quits on EOF.
+    from . import winjob
+
+    if not winjob.adopt_current_process() and sys.platform == "win32":
+        print("better.posture: no job object; relying on the worker's stdin EOF", file=sys.stderr)
+
     host = Host(app)
     worker = WorkerProcess(worker_command(), os.path.join(paths.state_dir(), "worker-stderr.log"), app)
     context = ContextProbe(app)

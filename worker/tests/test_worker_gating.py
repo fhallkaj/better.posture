@@ -14,6 +14,161 @@ if WORKER_DIR not in sys.path:
 import posture_worker
 
 
+class OnnxRuntimeTelemetryTests(unittest.TestCase):
+    def setUp(self):
+        self.real_version = posture_worker._installed_onnxruntime_version
+        # The fake runtimes stand in for a qualifying install on any host
+        # (the version gate itself is tested separately).
+        patcher = mock.patch.object(posture_worker, "_installed_onnxruntime_version", return_value="1.32.0")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_telemetry_is_disabled_on_every_import_path(self):
+        fake = types.ModuleType("onnxruntime")
+        fake.disable_telemetry_events = mock.Mock()
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake}):
+            self.assertIs(posture_worker.import_onnxruntime(), fake)
+            self.assertEqual(fake.disable_telemetry_events.call_count, 1)
+            posture_worker.check_dependencies()  # the --check-deps path
+            self.assertEqual(fake.disable_telemetry_events.call_count, 2)
+
+    def test_telemetry_env_is_set_before_the_runtime_initializes(self):
+        import importlib.abc
+        import importlib.machinery
+
+        seen = {}
+
+        class Loader(importlib.abc.Loader):
+            def create_module(self, spec):
+                return None
+
+            def exec_module(self, module):  # the runtime's native init runs here
+                seen["env"] = os.environ.get("ORT_DISABLE_TELEMETRY")
+                module.disable_telemetry_events = lambda: None
+
+        class Finder(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == "onnxruntime":
+                    return importlib.machinery.ModuleSpec(name, Loader())
+                return None
+
+        saved = sys.modules.pop("onnxruntime", None)
+        finder = Finder()
+        sys.meta_path.insert(0, finder)
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ORT_DISABLE_TELEMETRY", None)
+                posture_worker.import_onnxruntime()
+        finally:
+            sys.meta_path.remove(finder)
+            sys.modules.pop("onnxruntime", None)
+            if saved is not None:
+                sys.modules["onnxruntime"] = saved
+        self.assertEqual(seen.get("env"), "1")
+
+    def test_model_loading_disables_telemetry_before_the_session(self):
+        state = {"disabled": False}
+        fake = types.ModuleType("onnxruntime")
+        fake.disable_telemetry_events = lambda: state.update(disabled=True)
+        fake.SessionOptions = lambda: mock.MagicMock()
+        fake.ExecutionMode = types.SimpleNamespace(ORT_SEQUENTIAL=0)
+        fake.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+
+        def session(*_a, **_kw):
+            self.assertTrue(state["disabled"], "session created before telemetry was disabled")
+            s = mock.Mock()
+            s.get_inputs.return_value = [types.SimpleNamespace(name="in", type="tensor(int32)", shape=[1, 192, 192, 3])]
+            s.get_outputs.return_value = [types.SimpleNamespace(name="out")]
+            return s
+
+        fake.InferenceSession = session
+        cv2 = types.ModuleType("cv2")
+        cv2.setNumThreads = lambda n: None
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake, "cv2": cv2}):
+            engine = posture_worker.PoseEngine("model.onnx")
+        self.assertEqual(engine.input_size, 192)
+
+    def test_windows_rejects_old_runtimes_before_importing_them(self):
+        imported = []
+        fake = types.ModuleType("onnxruntime")
+        fake.disable_telemetry_events = lambda: None
+
+        def version():
+            return current["v"]
+
+        current = {}
+        real_import = __import__
+
+        def guard(name, *a, **kw):
+            if name == "onnxruntime":
+                imported.append(name)
+                return fake
+            return real_import(name, *a, **kw)
+
+        with mock.patch.object(posture_worker.sys, "platform", "win32"), \
+                mock.patch.object(posture_worker, "_installed_onnxruntime_version", side_effect=version), \
+                mock.patch("builtins.__import__", side_effect=guard):
+            for v in (None, "1.17.3", "1.31.9", "1.4", "dev", "1.32.0rc1", "1.32rc1", "1.32.0.dev1", "1.32.0b2"):
+                current["v"] = v
+                with self.assertRaises(ImportError, msg=v):
+                    posture_worker.import_onnxruntime()
+            self.assertEqual(imported, [])  # rejected without ever importing
+            for v in ("1.32.0", "1.32", "1.32.0.post1", "1.32.1rc1", "1.40.1", "2.0.0rc1", "1.32.0+cpu"):
+                current["v"] = v
+                self.assertIs(posture_worker.import_onnxruntime(), fake)
+
+    def test_version_comes_from_the_package_python_would_import(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            pkg = os.path.join(d, "onnxruntime")
+            os.makedirs(pkg)
+            with open(os.path.join(pkg, "__init__.py"), "w") as f:
+                f.write('__version__ = "1.17.1"\nraise SystemExit("must not be imported")\n')
+            saved = sys.modules.pop("onnxruntime", None)
+            sys.path.insert(0, d)
+            try:
+                # A stale package on the import path wins over any metadata.
+                self.assertEqual(self.real_version(), "1.17.1")
+                self.assertNotIn("onnxruntime", sys.modules)
+            finally:
+                sys.path.remove(d)
+                if saved is not None:
+                    sys.modules["onnxruntime"] = saved
+
+    def test_version_needs_the_build_info_to_agree(self):
+        import tempfile
+
+        for init_v, build_v, want in (("1.32.0", "1.32.0", "1.32.0"), ("1.32.0", "1.32.0rc1", None),
+                                      ("1.31.0", "1.32.0", None), ("1.32.0", None, "1.32.0")):
+            with tempfile.TemporaryDirectory() as d:
+                pkg = os.path.join(d, "onnxruntime")
+                os.makedirs(os.path.join(pkg, "capi"))
+                with open(os.path.join(pkg, "__init__.py"), "w") as f:
+                    f.write('__version__ = "%s"\n' % init_v)
+                if build_v is not None:
+                    with open(os.path.join(pkg, "capi", "build_and_package_info.py"), "w") as f:
+                        f.write("package_name = 'onnxruntime'\n__version__ = '%s'\n" % build_v)
+                saved = sys.modules.pop("onnxruntime", None)
+                sys.path.insert(0, d)
+                try:
+                    self.assertEqual(self.real_version(), want, (init_v, build_v))
+                finally:
+                    sys.path.remove(d)
+                    if saved is not None:
+                        sys.modules["onnxruntime"] = saved
+
+    def test_runtimes_without_the_switch(self):
+        fake = types.ModuleType("onnxruntime")
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake}):
+            with mock.patch.object(posture_worker.sys, "platform", "linux"):
+                self.assertIs(posture_worker.import_onnxruntime(), fake)
+            with mock.patch.object(posture_worker.sys, "platform", "win32"):
+                with self.assertRaises(ImportError):
+                    posture_worker.import_onnxruntime()
+                self.assertIn("onnxruntime", posture_worker.check_dependencies()[1])
+
+
 class WorkerCaptureGateTests(unittest.TestCase):
     def setUp(self):
         self.emitted = []
