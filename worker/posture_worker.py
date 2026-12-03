@@ -834,11 +834,27 @@ class PostureWorker:
 
             feats = metrics.extract_features(kps)
             framing_ok = bool(feats and feats.get("framingOk"))
+            # At the desk but facing another screen: no posture verdict, and
+            # not "away" either. Calibration still sees the raw frame.
+            # With sit/stand detection on, a pose that matches any calibrated
+            # mode (e.g. standing while in seated mode) is not "elsewhere", so
+            # detection can see it. Otherwise only the active baseline counts.
+            x_bounds = metrics.image_x_bounds(pad_info)
+            if self.auto_stand_detect:
+                refs = [b for b in self.baselines.values() if b] or [None]
+            else:
+                refs = [self.baselines.get(self.mode)]
+            looking_away = not self.calibrating_mode and (
+                (feats is None and metrics.partially_visible(kps))
+                or (feats is not None and all(
+                    metrics.facing_elsewhere(feats, ref, x_bounds) for ref in refs
+                ))
+            )
 
             payload: Dict[str, Any] = {
                 "type": "frame",
                 "ts": captured_at,
-                "present": bool(feats),
+                "present": bool(feats) or looking_away,
                 "framingOk": framing_ok,
                 "mode": self.mode,
             }
@@ -856,7 +872,12 @@ class PostureWorker:
                     # Capture is over; don't let this frame re-mark it as running.
                     payload.pop("calibrating", None)
 
-            if feats:
+            if looking_away:
+                # Don't blend a turned-head view into the smoothed posture.
+                self.smoothed = None
+                payload["lookingAway"] = True
+                payload["calibrated"] = self.mode in self.baselines
+            elif feats:
                 self.smoothed = metrics.smooth_features(feats, self.smoothed, alpha=0.28)
                 if self.auto_stand_detect and not self.calibrating_mode:
                     suggested = metrics.suggest_posture_mode(self.smoothed, self.baselines, self.mode)
@@ -867,6 +888,7 @@ class PostureWorker:
                     payload["eval"] = metrics.evaluate_posture(
                         self.smoothed, active_base, sensitivity=self.sensitivity
                     )
+                    payload["setupShifted"] = metrics.setup_shifted(self.smoothed, active_base)
                 else:
                     payload["calibrated"] = False
             else:

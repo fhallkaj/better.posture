@@ -121,7 +121,7 @@
       {
         "key": "recalibrateOnWake",
         "type": "boolean",
-        "label": "Show quick recalibrate prompt on boot or wake from sleep",
+        "label": "Show quick recalibrate prompt on boot, wake from sleep, or when your setup moves",
         "defaultValue": true
       },
       {

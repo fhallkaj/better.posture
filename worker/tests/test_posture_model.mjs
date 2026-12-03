@@ -231,4 +231,138 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(s.stats.days[key].breaksTaken, 1);
 }
 
-console.log("PostureModel.js tests passed (8 suites)");
+// 9. Setup drift: only a sustained shift prompts, once, then cools down
+{
+  const s = Model.createState();
+  const f = (shifted) => ({ present: true, calibrated: true, setupShifted: shifted });
+  const run = (from, secs, shifted) => {
+    let fired = 0;
+    for (let t = from; t < from + secs; t++) if (Model.trackSetupDrift(s, f(shifted), BASE_NOW + t * 1000)) fired++;
+    return fired;
+  };
+  assert.equal(run(0, 50, true), 0, "50 s shifted is not enough");
+  assert.equal(run(50, 3, false), 0, "a brief return doesn't reset");
+  assert.equal(run(53, 15, true), 1, "sustained shift prompts once");
+  Model.markDriftPromptShown(s, BASE_NOW + 68 * 1000);
+  assert.equal(run(68, 120, true), 0, "cooldown after the prompt is shown: no repeat");
+  const q = Model.createState();
+  for (let i = 0; i < 62; i++) Model.trackSetupDrift(q, f(true), BASE_NOW + i * 1000);
+  // Prompt queued but never shown: a later sustained shift can prompt again.
+  let again = false;
+  for (let i = 62; i < 200; i++) again = Model.trackSetupDrift(q, f(true), BASE_NOW + i * 1000) || again;
+  assert.equal(again, true, "unseen prompt doesn't start the cooldown");
+
+  const t = Model.createState();
+  for (let i = 0; i < 40; i++) Model.trackSetupDrift(t, f(true), BASE_NOW + i * 1000);
+  for (let i = 40; i < 50; i++) Model.trackSetupDrift(t, f(false), BASE_NOW + i * 1000);
+  let fired = false;
+  for (let i = 50; i < 100; i++) fired = Model.trackSetupDrift(t, f(true), BASE_NOW + i * 1000) || fired;
+  assert.equal(fired, false, "8 s back in place restarts the 60 s timer");
+
+  const u = Model.createState();
+  for (let i = 0; i < 60; i++) Model.trackSetupDrift(u, f(true), BASE_NOW + i * 1000);
+  Model.resetSetupDrift(u);
+  assert.equal(Model.trackSetupDrift(u, f(true), BASE_NOW + 61000), false, "recalibration resets");
+  assert.equal(Model.trackSetupDrift(u, { present: true, calibrated: true }, BASE_NOW + 62000), false, "no flag, no drift");
+}
+
+// 10. Facing another screen: not away, no alerts, recovers on return
+{
+  const s = Model.createState();
+  const cfg = Model.defaultSettings();
+  const bad = { present: true, calibrated: true, eval: { isBad: true, primaryIssue: "slouch", issues: ["slouch"], severity: 1.3 } };
+  const away = { present: true, calibrated: true, lookingAway: true };
+  for (let i = 0; i < 30; i++) Model.applyFrame(s, bad, cfg, 1.0, BASE_NOW + i * 1000);
+  assert.equal(s.postureStage, "amber");
+  Model.applyFrame(s, away, cfg, 1.0, BASE_NOW + 30000);
+  assert.equal(s.postureStage, "amber", "a short glance keeps the stage");
+  for (let i = 31; i < 300; i++) Model.applyFrame(s, away, cfg, 1.0, BASE_NOW + i * 1000);
+  assert.equal(s.postureStage, "elsewhere");
+  assert.equal(s.present, true, "still at the desk");
+  assert.equal(s.badDurationSec, 0);
+  assert.deepEqual(Model.tickErgonomics(s, cfg, true, BASE_NOW + 300000, false).filter(e => e.type === "break_completed"), []);
+  Model.applyFrame(s, bad, cfg, 1.0, BASE_NOW + 301000);
+  assert.equal(s.postureStage, "grace", "posture tracking resumes from scratch");
+  assert.equal(s.elsewhereSec, 0);
+}
+
+// 11. Review regressions: glances, gaps and in-place frames
+{
+  const cfg = Model.defaultSettings();
+  const bad = { present: true, calibrated: true, eval: { isBad: true, primaryIssue: "slouch", issues: ["slouch"], severity: 1.3 } };
+  const glance = { present: true, calibrated: true, lookingAway: true };
+  // Brief glances pause, not reset, escalation.
+  const s = Model.createState();
+  let t = 0;
+  for (; t < 30; t++) Model.applyFrame(s, bad, cfg, 1.0, BASE_NOW + t * 1000);
+  const before = s.badDurationSec;
+  for (let k = 0; k < 10; k++) {
+    Model.applyFrame(s, glance, cfg, 1.0, BASE_NOW + t++ * 1000);
+    Model.applyFrame(s, bad, cfg, 1.0, BASE_NOW + t++ * 1000);
+  }
+  assert.ok(s.badDurationSec > before, "glances must not reset bad duration");
+  assert.notEqual(s.postureStage, "grace");
+  // Leaving the frame clears the glance timer.
+  const g = Model.createState();
+  for (let i = 0; i < 3; i++) Model.applyFrame(g, glance, cfg, 1.0, BASE_NOW + i * 1000);
+  Model.applyFrame(g, { present: false }, cfg, 1.0, BASE_NOW + 4000);
+  Model.applyFrame(g, glance, cfg, 1.0, BASE_NOW + 5000);
+  assert.notEqual(g.postureStage, "elsewhere", "separate glances don't add up");
+
+  const f = (shifted) => ({ present: true, calibrated: true, setupShifted: shifted });
+  // A gap (camera paused) restarts the drift episode.
+  const d = Model.createState();
+  for (let i = 0; i <= 55; i++) assert.equal(Model.trackSetupDrift(d, f(true), BASE_NOW + i * 1000), false);
+  // Camera paused 60 s; 10 s of shifted frames afterwards would cross the
+  // threshold only if the 55 s from before the pause were kept.
+  let afterPause = false;
+  for (let i = 0; i < 10; i++) afterPause = Model.trackSetupDrift(d, f(true), BASE_NOW + (116 + i) * 1000) || afterPause;
+  assert.equal(afterPause, false, "a pause restarts the drift episode");
+  // No prompt on an in-place frame.
+  const e = Model.createState();
+  for (let i = 0; i < 58; i++) Model.trackSetupDrift(e, f(true), BASE_NOW + i * 1000);
+  let fired = false;
+  for (let i = 58; i < 63; i++) fired = Model.trackSetupDrift(e, f(false), BASE_NOW + i * 1000) || fired;
+  assert.equal(fired, false, "back in place must not prompt");
+}
+
+// 12. Sparse shifted frames don't add up to drift; glances drop mode switches
+{
+  const f = (shifted) => ({ present: true, calibrated: true, setupShifted: shifted });
+  const s = Model.createState();
+  let fired = false;
+  for (let t = 0; t < 300; t++) fired = Model.trackSetupDrift(s, f(t % 7 === 0), BASE_NOW + t * 1000) || fired;
+  assert.equal(fired, false, "one shifted frame per 7 s is not drift");
+
+  const cfg = Model.defaultSettings();
+  const m = Model.createState();
+  const standing = { present: true, calibrated: true, suggestedMode: "standing", eval: { isBad: false, issues: [], severity: 0 } };
+  for (let i = 0; i < 5; i++) Model.applyFrame(m, standing, cfg, 1.0, BASE_NOW + i * 1000);
+  Model.applyFrame(m, { present: true, calibrated: true, lookingAway: true }, cfg, 1.0, BASE_NOW + 6000);
+  const ev = Model.applyFrame(m, standing, cfg, 1.0, BASE_NOW + 7000);
+  assert.equal(ev.filter(e => e.type === "mode_switched").length, 0, "hold restarts after a glance");
+}
+
+// 13. Out-of-view time isn't credited; back-in-place is reported
+{
+  const f = (shifted) => ({ present: true, calibrated: true, setupShifted: shifted });
+  const s = Model.createState();
+  let fired = false;
+  // 1 s shifted + 2 s out of view, repeated: only ~1/3 of wall time observed shifted.
+  for (let t = 0; t < 120; t += 3) {
+    fired = Model.trackSetupDrift(s, f(true), BASE_NOW + t * 1000) || fired;
+    fired = Model.trackSetupDrift(s, f(true), BASE_NOW + (t + 1) * 1000) || fired;
+    Model.trackSetupDrift(s, { present: false }, BASE_NOW + (t + 2) * 1000);
+  }
+  assert.equal(fired, false, "gaps out of view don't count toward drift");
+  const b = Model.createState();
+  for (let i = 0; i < 9; i++) Model.trackSetupDrift(b, f(false), BASE_NOW + i * 1000);
+  assert.equal(Model.setupBackInPlace(b, BASE_NOW + 8000), true);
+  assert.equal(Model.setupBackInPlace(Model.createState(), BASE_NOW), false);
+  const g = Model.createState();
+  Model.trackSetupDrift(g, f(false), BASE_NOW);
+  for (let i = 1; i < 10; i++) Model.trackSetupDrift(g, { present: true, calibrated: true, lookingAway: true }, BASE_NOW + i * 1000);
+  assert.equal(Model.setupBackInPlace(g, BASE_NOW + 10000), false, "unobserved time isn't recovery");
+}
+
+console.log("PostureModel.js tests passed (13 suites)");

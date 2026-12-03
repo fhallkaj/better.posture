@@ -182,6 +182,7 @@ def build_baseline(samples: Sequence[Dict[str, Any]]) -> Optional[Dict[str, floa
         "neckLengthNorm",
         "noseX",
         "noseY",
+        "eyeMidX",
         "eyeMidY",
         "shoulderMidX",
         "shoulderMidY",
@@ -449,3 +450,157 @@ def suggest_posture_mode(
     if current_mode == "standing" and d_seated < d_standing * 0.62:
         return "seated"
     return current_mode
+
+
+# Camera-setup drift: where the shoulders sit in the frame and how wide they
+# appear depend on where the camera is relative to the user, and barely move
+# with posture. A large, sustained change means the laptop/desk moved and the
+# baseline no longer fits. Posture changes (slouch, head forward) mostly move
+# the head, so they stay well inside these limits.
+SETUP_DRIFT = {
+    "maxCenterShiftX": 0.18,   # shoulder midpoint, fraction of frame width
+    "maxCenterShiftY": 0.16,   # shoulder midpoint, fraction of frame height
+    "minWidthRatio": 0.72,     # apparent shoulder width vs baseline (farther)
+    "maxWidthRatio": 1.40,     # (closer)
+}
+
+
+def setup_shifted(features: Optional[Dict[str, Any]], baseline: Optional[Dict[str, Any]]) -> bool:
+    """True when the user's position in frame is far from the baseline's."""
+    if not features or not baseline:
+        return False
+    try:
+        bw = float(baseline["shoulderWidth"])
+        w = float(features["shoulderWidth"])
+        dx = abs(float(features["shoulderMidX"]) - float(baseline["shoulderMidX"]))
+        dy = abs(float(features["shoulderMidY"]) - float(baseline["shoulderMidY"]))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not all(math.isfinite(v) for v in (bw, w, dx, dy)) or bw <= 0:
+        return False
+    ratio = w / bw
+    lim = SETUP_DRIFT
+    return (
+        dx > lim["maxCenterShiftX"]
+        or dy > lim["maxCenterShiftY"]
+        or ratio < lim["minWidthRatio"]
+        or ratio > lim["maxWidthRatio"]
+    )
+
+
+# "Working elsewhere": the user is at the desk but not facing this camera
+# (e.g. working on a second screen, so only half the face is in view). Posture
+# can't be judged from that view, and it must not count as being away (which
+# would credit a break) or as bad posture.
+ATTENTION = {
+    "minPointConf": 0.30,      # a keypoint counts as seen above this
+    "minSeenPoints": 3,        # of nose, eyes, ears, shoulders
+    "maxNoseOffset": 0.45,     # |noseX - eyeMidX| / eyeWidth (0 = facing camera)
+    "minEyeSpanRatio": 0.62,   # (eyeWidth/shoulderWidth) vs the baseline's
+    "edgeMargin": 0.15,        # eyes this close to the left/right frame edge
+    "shoulderEdge": 0.03,      # a shoulder at (or past) the frame edge
+    "sameSpotX": 0.12,         # ...unless the baseline was taken there too
+}
+
+
+def partially_visible(keypoints: Sequence[Sequence[float]]) -> bool:
+    """Someone is in view but face/shoulders are too incomplete for features."""
+    try:
+        upper = [keypoints[i] for i in (KP_NOSE, KP_LEFT_EYE, KP_RIGHT_EYE, KP_LEFT_EAR,
+                                        KP_RIGHT_EAR, KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER)]
+        seen = sum(1 for kp in upper if float(kp[2]) >= ATTENTION["minPointConf"])
+    except (IndexError, TypeError, ValueError):
+        return False
+    return seen >= ATTENTION["minSeenPoints"]
+
+
+def image_x_bounds(pad_info: Optional[Sequence[int]]) -> Tuple[float, float]:
+    """Horizontal extent of the real camera image inside the square padded
+    keypoint space (portrait feeds are padded left and right)."""
+    try:
+        _pad_top, pad_left, h, w = (int(v) for v in pad_info)  # type: ignore[union-attr]
+        side = float(max(h, w))
+        if side <= 0:
+            raise ValueError
+        return pad_left / side, (pad_left + w) / side
+    except (TypeError, ValueError):
+        return 0.0, 1.0
+
+
+def _nose_offset_along_eyes(f: Dict[str, Any]) -> Optional[float]:
+    """Nose displacement from the eye midpoint along the eye line, in eye
+    widths. Measured along the eye line (not the image x axis) so rolling the
+    head while still facing the camera doesn't read as turning away."""
+    try:
+        dx = float(f["noseX"]) - float(f["eyeMidX"])
+        dy = float(f["noseY"]) - float(f["eyeMidY"])
+        roll = math.radians(float(f.get("eyeRollDeg", 0.0)))
+        val = (dx * math.cos(roll) + dy * math.sin(roll)) / float(f["eyeWidth"])
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def facing_elsewhere(
+    features: Optional[Dict[str, Any]],
+    baseline: Optional[Dict[str, Any]] = None,
+    x_bounds: Tuple[float, float] = (0.0, 1.0),
+) -> bool:
+    """At the desk but not in front of this camera: head turned well away, or
+    sitting off to the side so the face/shoulders are cut off at the frame edge
+    (e.g. working on a second screen)."""
+    if not features:
+        return False
+    try:
+        eye_w = float(features["eyeWidth"])
+        sh_w = float(features["shoulderWidth"])
+        eye_x = float(features["eyeMidX"])
+        sh_x = float(features["shoulderMidX"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not all(math.isfinite(v) for v in (eye_w, sh_w, eye_x, sh_x)) or eye_w <= 0:
+        return False
+    offset = _nose_offset_along_eyes(features)
+    lim = ATTENTION
+
+    # Clipped at the left/right edge of the real camera image (not the
+    # padding), unless that is where the baseline was taken. Margins are
+    # fractions of the image width.
+    x0, x1 = x_bounds
+    span = max(1e-4, x1 - x0)
+    m = lim["edgeMargin"] * span
+    se = lim["shoulderEdge"] * span
+    # Horizontal half-span of the shoulders (shoulderWidth is the Euclidean
+    # distance, so project it using the shoulder tilt).
+    try:
+        half_dx = abs(sh_w * math.cos(math.radians(float(features.get("shoulderTiltDeg", 0.0))))) / 2.0
+    except (TypeError, ValueError):
+        half_dx = sh_w / 2.0
+    clipped = (
+        eye_x < x0 + m or eye_x > x1 - m
+        or sh_x - half_dx < x0 + se or sh_x + half_dx > x1 - se
+    )
+    if clipped:
+        try:
+            usual_spot = abs(sh_x - float(baseline["shoulderMidX"])) < lim["sameSpotX"] if baseline else False
+        except (KeyError, TypeError, ValueError):
+            usual_spot = False
+        if not usual_spot:
+            return True
+
+    # Head turn relative to the calibrated pose, so a camera mounted to one
+    # side (a permanently angled face) isn't read as looking away. Without a
+    # baseline the absolute angle is used; a baseline from before eyeMidX was
+    # stored has no reference angle, so this check is skipped for it.
+    base_offset: Optional[float] = _nose_offset_along_eyes(baseline) if baseline else 0.0
+    if offset is not None and base_offset is not None and abs(offset - base_offset) > lim["maxNoseOffset"]:
+        return True
+    if baseline:
+        try:
+            base_span = float(baseline["eyeWidth"]) / float(baseline["shoulderWidth"])
+            span = eye_w / max(1e-4, sh_w)
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            return False
+        if math.isfinite(base_span) and base_span > 0 and span / base_span < lim["minEyeSpanRatio"]:
+            return True
+    return False
