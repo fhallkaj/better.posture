@@ -553,6 +553,18 @@ function setupBackInPlace(state, nowMs) {
 // actually observed shifted counts; brief returns to the usual spot pause the
 // count, and DRIFT_CLEAR_MS back in place (or a gap) resets it.
 function trackSetupDrift(state, frame, nowMs) {
+  // A glance at another screen (or shoulders flickering out of view at the
+  // frame edge) is seen but not measurable: the shifted time gathered so far
+  // is kept, but no time is credited across the glance (only intervals
+  // between two consecutive shifted frames count), and it isn't time back in
+  // place.
+  if (frame && frame.present && frame.lookingAway) {
+    if (state.driftLastFrameMs && nowMs - state.driftLastFrameMs >= DRIFT_ABSENT_RESET_MS) resetSetupDrift(state)
+    state.driftLastFrameMs = nowMs
+    state.driftPrevShifted = false
+    state.driftInPlaceSinceMs = 0
+    return false
+  }
   if (!frame || !frame.present || !frame.calibrated || frame.setupShifted === undefined) {
     // Unobserved: keep the total, but neither shifted nor in-place time is
     // credited across this gap.
