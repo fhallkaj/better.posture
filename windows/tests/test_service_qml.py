@@ -669,6 +669,114 @@ class ServiceQmlTests(unittest.TestCase):
             while self.context.busy():
                 self.spin(5)
 
+    def test_hung_lock_probe_revokes_at_the_deadline(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.assertIs(self.worker.last("configure")["captureAllowed"], True)
+        self.root.setProperty("contextProbeDeadlineMs", 300)
+        release = threading.Event()
+        with mock.patch.object(platform_win, "lock_state", side_effect=lambda: release.wait(5) and False):
+            self.root.startContextProbe()
+            self.spin(600)
+            # Revoked before the 12 s staleness check or the lease could expire.
+            self.assertIs(self.worker.last("configure")["captureAllowed"], False)
+            self.assertEqual(self.root.property("effectiveStatus"), "contextUnknown")
+            # A poll while the thread is still stuck grants nothing.
+            self.root.startContextProbe()
+            self.spin(20)
+            self.assertIs(self.root.property("contextHealthy"), False)
+            release.set()
+            while self.context.busy():
+                self.spin(5)
+            self.spin(20)
+        # The late "unlocked" answer of the abandoned run grants nothing.
+        self.assertIs(self.root.property("contextHealthy"), False)
+        self.probe()
+        self.assertIs(self.worker.last("configure")["captureAllowed"], True)
+
+    def test_slow_lock_answer_is_not_cut_off_by_the_next_poll(self):
+        self.load()
+        self.ready()
+        self.probe()
+        first = self.worker.last("renew_capture")["captureUntilMs"]
+        before = len(self.worker.sent)
+
+        def slow_lock():
+            time.sleep(1.0)
+            return False
+
+        with mock.patch.object(platform_win, "lock_state", side_effect=slow_lock):
+            self.root.startContextProbe()
+            self.spin(300)
+            self.root.startContextProbe()  # the next poll arrives mid-query
+            while self.context.busy():
+                self.spin(5)
+            self.spin(20)
+        self.assertIs(self.root.property("contextHealthy"), True)
+        revoked = [m for m in self.worker.sent[before:] if m.get("cmd") == "configure" and not m["captureAllowed"]]
+        self.assertEqual(revoked, [])
+        # The slow answer itself was accepted: it renewed the lease.
+        self.assertGreater(self.worker.last("renew_capture")["captureUntilMs"], first)
+
+    def test_late_answer_of_an_abandoned_run_is_ignored(self):
+        self.load()
+        self.ready()
+        self.probe()
+        # The deadline already failed run 1; its answer arrives during run 2.
+        self.root.setProperty("_contextProbeInFlight", True)
+        self.root.setProperty("_contextProbeId", 2)
+        self.root.setProperty("contextHealthy", False)
+        late = "LOCK 0 %d" % int(time.time() * 1000)
+        self.context.lockReady.emit(1, late)
+        self.spin(10)
+        self.assertIs(self.root.property("contextHealthy"), False)
+        self.assertIs(self.root.property("_contextProbeInFlight"), True)  # run 2 still pending
+        self.context.lockReady.emit(2, late)
+        self.spin(10)
+        self.assertIs(self.root.property("contextHealthy"), True)
+
+    def test_slow_reminder_scan_does_not_revoke_capture(self):
+        self.load()
+        self.ready()
+        self.probe()
+        before = len(self.worker.sent)
+        release = threading.Event()
+        with mock.patch.object(platform_win, "recording_active", side_effect=lambda: release.wait(5) and False):
+            self.root.startContextProbe()
+            self.spin(100)  # lock result applied; recorder scan still running
+            self.root.startContextProbe()  # poll while the probe thread is busy
+            self.spin(20)
+            self.assertIs(self.root.property("contextHealthy"), True)
+            release.set()
+            while self.context.busy():
+                self.spin(5)
+        revoked = [m for m in self.worker.sent[before:] if m.get("cmd") == "configure" and not m["captureAllowed"]]
+        self.assertEqual(revoked, [])
+
+    def test_only_a_strict_lock_line_grants_capture(self):
+        self.load()
+        self.ready()
+        now = int(time.time() * 1000)
+        for bad in ("LOCK 0 %d extra" % now, "LOCK 0 %d.5" % now, "LOCK 0 1e12", "LOCK FAIL", "",
+                    "CTX 0 0", "LOCK 0 %d" % (now - 10000), "LOCK 1 %d" % (now - 10000), "LOCK 1"):
+            self.probe()
+            self.assertIs(self.root.property("contextHealthy"), True)
+            with mock.patch.object(ContextProbe, "lockLine", return_value=bad):
+                self.probe()
+            self.assertIs(self.root.property("contextHealthy"), False, bad)
+            self.assertEqual(self.root.property("effectiveStatus"), "contextUnknown", bad)
+            self.assertIs(self.worker.last("configure")["captureAllowed"], False, bad)
+
+    def test_overlay_results_cannot_grant_capture(self):
+        self.locked = None
+        self.load()
+        self.ready()
+        with mock.patch.object(ContextProbe, "contextLine", return_value="LOCK 0 %d" % int(time.time() * 1000)):
+            self.probe()
+        self.assertIs(self.root.property("contextHealthy"), False)
+        self.assertIs(self.worker.last("configure")["captureAllowed"], False)
+
     def test_frames_drive_the_posture_state(self):
         self.load()
         self.ready()

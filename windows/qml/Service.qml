@@ -52,6 +52,8 @@ Item {
   // Context probe health. Fails closed: until a probe has succeeded recently,
   // the camera is paused, so a hung/failed probe can never leave capture
   // running while the screen is locked.
+  // A lock probe without a result by this deadline revokes capture.
+  property int contextProbeDeadlineMs: 6000
   readonly property int contextStaleMs: 12000
   readonly property int contextMaxResultAgeMs: 3000
   property bool contextHealthy: false
@@ -623,24 +625,90 @@ Item {
 
   // ------------------------------------------------------- context probe
 
-  // The Win32 probe is synchronous; its result lines use the same format
-  // the Linux shell probe printed. The lock result is applied (and any
-  // revocation sent to the worker) before the reminder-only checks run. No
-  // LOCK result fails closed.
+  // The Win32 probe runs on a background thread; its result lines use the
+  // same format the Linux shell probe prints. The lock result (lockReady) is
+  // the only thing that can grant or renew capture, and it is applied (and
+  // any revocation sent to the worker) before the reminder-only checks run
+  // (contextReady). A missing, malformed or late lock result fails closed.
+
+  // True from starting a lock probe until its result has been applied. A run
+  // that never reports (a hung Win32 query) is failed closed by the deadline
+  // or by the next start.
+  property bool _contextProbeInFlight: false
+  property int _contextProbeId: 0    // id of the run in flight; results are matched to it
+
   function startContextProbe() {
-    // Runs off the UI thread; a probe still in flight is not doubled up.
-    context.request(!!settings.suppressRecording)
+    // A lock result still pending is left to its own deadline, so a slow but
+    // valid answer is not cut off by the next poll.
+    if (_contextProbeInFlight) return
+    // Runs off the UI thread. While the previous run is still busy (a slow
+    // reminder-only scan, or a lock query already failed by its deadline),
+    // this poll is skipped: the last verified result keeps expiring on its
+    // own (staleness check and capture lease), so nothing is granted.
+    var id = Number(context.request(!!settings.suppressRecording))
+    if (!(id > 0)) return
+    _contextProbeId = id
+    _contextProbeInFlight = true
+    contextProbeDeadline.restart()
   }
-  function handleLockProbe(line) {
-    _contextProbeGotResult = false
-    handleContextLine(String(line || ""))
-    if (!_contextProbeGotResult) markContextProbeFailed()
+
+  // Lock probe output only: exactly one strictly formatted
+  // "LOCK 0|1 <epoch ms>" line from the probe in flight. Anything else
+  // (FAIL, garbage) fails closed; a late answer from a run the deadline
+  // already failed (any other id) is ignored and never grants.
+  function handleLockProbe(id, rawLine) {
+    if (!_contextProbeInFlight || Number(id) !== _contextProbeId) return
+    _contextProbeInFlight = false
+    contextProbeDeadline.stop()
+    var parts = String(rawLine || "").trim().split(/\s+/)
+    var wellFormed = parts.length === 3 && parts[0] === "LOCK"
+      && (parts[1] === "0" || parts[1] === "1") && /^[0-9]{10,16}$/.test(parts[2])
+    // Anchor freshness to when the probe observed the lock state, not when
+    // we read the line; a result delayed by a stall/suspend is rejected.
+    var observedMs = wellFormed ? Number(parts[2]) : NaN
+    var ageMs = Date.now() - observedMs
+    _contextProbeGotResult = wellFormed && ageMs >= -1000 && ageMs <= contextMaxResultAgeMs
+    if (!_contextProbeGotResult) {
+      markContextProbeFailed()
+      return
+    }
+    // Timestamp first: the captureAllowed change below re-sends the config,
+    // whose lease is computed from lastContextOkMs.
+    lastContextOkMs = observedMs
+    isLocked = parts[1] === "1"
+    contextHealthy = true
+    // Renew the worker's capture lease only on a verified-unlocked probe,
+    // anchored at this probe's time rather than at delivery.
+    if (captureAllowed) sendWorkerCommand({ cmd: "renew_capture", captureUntilMs: captureUntilMs() })
+  }
+
+  // Overlay probe output only: never touches camera authorization.
+  function handleOverlayLine(rawLine) {
+    var parts = String(rawLine || "").trim().split(/\s+/)
+    if (parts[0] === "CTX" && parts.length >= 3) {
+      isFullscreen = parts[1] === "1"
+      isRecording = parts[2] === "1"
+    }
   }
 
   Connections {
     target: context
-    function onLockReady(line) { root.handleLockProbe(line) }
-    function onContextReady(line) { root.handleContextLine(String(line || "")) }
+    function onLockReady(id, line) { root.handleLockProbe(id, line) }
+    function onContextReady(line) { root.handleOverlayLine(line) }
+  }
+
+  Timer {
+    id: contextProbeDeadline
+    interval: root.contextProbeDeadlineMs
+    repeat: false
+    onTriggered: {
+      // No result within the deadline (hung Win32 query): revoke now
+      // rather than waiting for the lease to run out.
+      if (root._contextProbeInFlight) {
+        root._contextProbeInFlight = false
+        root.markContextProbeFailed()
+      }
+    }
   }
 
   function updateIdle() {
@@ -663,33 +731,11 @@ Item {
     return lastContextOkMs + captureLeaseMs
   }
 
+  // Fail closed and actively revoke: the worker drops any lease it holds
+  // (captureAllowed=false), even if contextHealthy was already false.
   function markContextProbeFailed() {
     contextHealthy = false
-  }
-
-  function handleContextLine(rawLine) {
-    var parts = String(rawLine || "").trim().split(/\s+/)
-    if (parts[0] === "LOCK") {
-      // Anchor freshness to when the probe observed the lock state, not when
-      // we read the line; a result delayed by a stall/suspend is rejected.
-      var observedMs = Number(parts[2])
-      var ageMs = Date.now() - observedMs
-      if ((parts[1] === "0" || parts[1] === "1") && isFinite(observedMs) && ageMs >= -1000 && ageMs <= contextMaxResultAgeMs) {
-        _contextProbeGotResult = true
-        isLocked = parts[1] === "1"
-        lastContextOkMs = observedMs
-        contextHealthy = true
-        // Renew the worker's capture lease only on a verified-unlocked probe,
-        // anchored at this probe's time rather than at delivery.
-        if (captureAllowed) sendWorkerCommand({ cmd: "renew_capture", captureUntilMs: captureUntilMs() })
-      } else {
-        markContextProbeFailed()
-      }
-    } else if (parts[0] === "CTX" && parts.length >= 3) {
-      // Overlay-only signals; never affect camera gating.
-      isFullscreen = parts[1] === "1"
-      isRecording = parts[2] === "1"
-    }
+    sendWorkerConfig()
   }
 
   function checkContextStaleness(now) {

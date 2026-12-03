@@ -417,41 +417,47 @@ class ContextProbe(QObject):
     (lockReady, camera gating) is delivered before the slower,
     reminder-only fullscreen/recording checks run (contextReady). A probe
     that never answers leaves the capture lease to expire: fail closed.
+    Each lockReady carries the id request() returned, so a late answer from
+    an abandoned run can't be taken for the current one.
     """
 
-    lockReady = Signal(str)
+    lockReady = Signal(int, str)
     contextReady = Signal(str)
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
         self._busy = False
         self._busy_lock = threading.Lock()
+        self._next_id = 0
         # A failed recorder scan keeps the last known answer (so suppression
         # is not lifted mid-recording by one bad poll).
         self._last_recording = False
 
-    @Slot(bool, result=bool)
-    def request(self, check_recording: bool) -> bool:
-        """Start a probe; False if the previous one is still running."""
+    @Slot(bool, result=int)
+    def request(self, check_recording: bool) -> int:
+        """Start a probe and return its id (> 0); 0 if the previous one is still running."""
         with self._busy_lock:
             if self._busy:
-                return False
+                return 0
             self._busy = True
-        threading.Thread(target=self._run, args=(bool(check_recording),), daemon=True, name="context-probe").start()
-        return True
+            self._next_id = self._next_id % 2_000_000_000 + 1
+            probe_id = self._next_id
+        threading.Thread(target=self._run, args=(probe_id, bool(check_recording)), daemon=True,
+                         name="context-probe").start()
+        return probe_id
 
     @Slot(result=bool)
     def busy(self) -> bool:
         with self._busy_lock:
             return self._busy
 
-    def _run(self, check_recording: bool) -> None:
+    def _run(self, probe_id: int, check_recording: bool) -> None:
         try:
             try:
                 line = self.lockLine()
             except Exception:
                 line = "LOCK FAIL"
-            self.lockReady.emit(line)
+            self.lockReady.emit(probe_id, line)
             try:
                 ctx = self.contextLine(check_recording)
             except Exception:
