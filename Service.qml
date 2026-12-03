@@ -587,6 +587,7 @@ Item {
     if (contextProbe.running) return
     _contextProbeGotResult = false
     _pendingLock = null
+    _lockProbePoisoned = false
     contextProbe.running = true
     contextProbeDeadline.restart()
     if (!overlayProbe.running) overlayProbe.running = true
@@ -606,22 +607,34 @@ Item {
     sendWorkerConfig()
   }
 
-  function handleContextLine(rawLine) {
+  // Lock probe output only. Exactly one well-formed LOCK line per run;
+  // anything else (FAIL, a second LOCK line, garbage) poisons the run so it
+  // fails closed at exit.
+  property bool _lockProbePoisoned: false
+  function handleLockLine(rawLine) {
+    // Any other record, including a blank one, poisons the run.
     var parts = String(rawLine || "").trim().split(/\s+/)
-    if (parts[0] === "LOCK") {
+    if (parts[0] === "LOCK" && parts[1] === "1") {
+      // Locked: revoking is always safe, so apply it at once.
+      isLocked = true
+    }
+    // Strict format: "LOCK 0|1 <epoch ms>" and nothing else on stdout.
+    var wellFormed = parts.length === 3 && parts[0] === "LOCK"
+      && (parts[1] === "0" || parts[1] === "1") && /^[0-9]{10,16}$/.test(parts[2])
+    if (_pendingLock === null && !_lockProbePoisoned && wellFormed) {
       var observedMs = Number(parts[2])
-      if (parts[1] === "1") {
-        // Locked: revoking is always safe, so apply it at once.
-        isLocked = true
-      }
-      if ((parts[1] === "0" || parts[1] === "1") && isFinite(observedMs)) {
-        _pendingLock = { locked: parts[1] === "1", observedMs: observedMs }
-      } else {
-        _pendingLock = null
-        markContextProbeFailed()
-      }
-    } else if (parts[0] === "CTX" && parts.length >= 3) {
-      // Overlay-only signals; never affect camera gating.
+      _pendingLock = { locked: parts[1] === "1", observedMs: observedMs }
+    } else {
+      _pendingLock = null
+      _lockProbePoisoned = true
+      markContextProbeFailed()
+    }
+  }
+
+  // Overlay probe output only: never touches camera authorization.
+  function handleOverlayLine(rawLine) {
+    var parts = String(rawLine || "").trim().split(/\s+/)
+    if (parts[0] === "CTX" && parts.length >= 3) {
       isFullscreen = parts[1] === "1"
       isRecording = parts[2] === "1"
     }
@@ -631,8 +644,9 @@ Item {
   // it succeeded (exit 0 with a well-formed lock line) and the observation is
   // still fresh; anything else fails closed and revokes.
   function finishContextProbe(exitCode) {
-    var lock = _pendingLock
+    var lock = _lockProbePoisoned ? null : _pendingLock
     _pendingLock = null
+    _lockProbePoisoned = false
     // Anchor freshness to when the probe observed the lock state, not when
     // the probe finished; a result delayed by a stall/suspend is rejected.
     var ageMs = lock ? Date.now() - lock.observedMs : Infinity
@@ -1053,7 +1067,7 @@ Item {
       "if [[ $lk == true ]]; then echo \"LOCK 1 $obs\"; elif [[ $lk == false ]]; then echo \"LOCK 0 $obs\"; else echo 'LOCK FAIL'; exit 1; fi"
     ]
     stdout: SplitParser {
-      onRead: function(line) { root.handleContextLine(line) }
+      onRead: function(line) { root.handleLockLine(line) }
     }
     onExited: function(exitCode) {
       contextProbeDeadline.stop()
@@ -1084,7 +1098,7 @@ Item {
       "printf 'CTX %s %s\\n' \"$fs\" \"$rec\""
     ]
     stdout: SplitParser {
-      onRead: function(line) { root.handleContextLine(line) }
+      onRead: function(line) { root.handleOverlayLine(line) }
     }
   }
 
