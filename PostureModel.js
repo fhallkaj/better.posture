@@ -126,7 +126,8 @@ function last7Days(statsStore, nowMs) {
 
 function createState() {
   return {
-    postureStage: "good",        // good | grace | amber | red | away | uncalibrated
+    postureStage: "good",        // good | grace | amber | red | away | elsewhere | uncalibrated
+    elsewhereSec: 0,
     primaryIssue: "none",
     issues: [],
     severity: 0,
@@ -165,6 +166,8 @@ function createState() {
 }
 
 // Advance posture escalation from a new vision frame sample.
+var ELSEWHERE_AFTER_SEC = 4.0
+
 function applyFrame(state, frame, settings, dtSec, nowMs) {
   var cfg = mergeSettings(settings)
   var dt = Math.max(0.05, Math.min(5.0, Number(dtSec) || 0.65))
@@ -172,6 +175,7 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
 
   if (!frame || !frame.present) {
     state.present = false
+    state.elsewhereSec = 0
     if (!state.absentSinceMs) state.absentSinceMs = nowMs
     state.awayDurationSec = Math.max(state.awayDurationSec + dt, (nowMs - state.absentSinceMs) / 1000.0)
     state.goodRecoverySec = 0
@@ -189,6 +193,37 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
   state.present = true
   state.awayDurationSec = 0
   state.absentSinceMs = 0
+
+  // At the desk but facing another screen (half a face in view): still
+  // sitting, so no break is credited, but posture can't be judged. A short
+  // glance keeps the current stage; a sustained one shows "elsewhere".
+  if (frame.lookingAway) {
+    state.elsewhereSec = (Number(state.elsewhereSec) || 0) + dt
+    // No sit/stand evidence while facing elsewhere: drop any pending switch.
+    state.modeSwitchCandidate = ""
+    state.modeSwitchHoldSec = 0
+    // Motion is measured between consecutive evaluated frames only: a glance
+    // breaks the sequence, so it can't complete a stretch detection later.
+    state.prevMeterTilt = null
+    state.prevMeterTurtle = null
+    state.prevMeterSlouch = null
+    state.stretchMotionFrames = 0
+    state.motionEnergy = 0
+    // A brief glance pauses posture timers (no reset), so repeated glances
+    // can't keep a bad posture from escalating.
+    if (state.elsewhereSec >= ELSEWHERE_AFTER_SEC) {
+      state.goodRecoverySec = 0
+      state.badDurationSec = 0
+      state.postureStage = "elsewhere"
+      state.primaryIssue = "none"
+      state.issues = []
+      state.severity = 0
+      state.countedRedThisEpisode = false
+    }
+    return events
+  }
+  if (state.postureStage === "elsewhere") state.postureStage = "good"
+  state.elsewhereSec = 0
 
   // Auto sit-stand baseline detection with 6s hold hysteresis
   if (cfg.autoStandDetect && frame.suggestedMode && frame.suggestedMode !== state.mode) {
@@ -491,6 +526,67 @@ function computeGlowState(state, settings, suppressed) {
   return { mode: "off", opacity: 0, pulsing: false }
 }
 
+// Camera-setup drift (desk/laptop moved). The worker flags each calibrated
+// frame whose shoulder position/size in the frame is far from the baseline
+// (frame.setupShifted). Only a sustained shift triggers a recalibrate prompt:
+// brief leans, stretches or someone walking by must not.
+var DRIFT_SUSTAIN_MS = 60000      // observed shifted for this long in total
+var DRIFT_CLEAR_MS = 8000         // this long back in place resets the timer
+var DRIFT_ABSENT_RESET_MS = 15000 // user gone this long resets the timer
+var DRIFT_COOLDOWN_MS = 30 * 60000
+var DRIFT_MAX_STEP_MS = 3000      // credit at most this per observed frame
+
+function resetSetupDrift(state) {
+  state.driftShiftedMs = 0
+  state.driftPrevShifted = false
+  state.driftInPlaceSinceMs = 0
+  state.driftLastFrameMs = 0
+}
+
+// True once the setup has been observed back in place long enough to drop a
+// queued drift prompt.
+function setupBackInPlace(state, nowMs) {
+  return !!state.driftInPlaceSinceMs && nowMs - state.driftInPlaceSinceMs >= DRIFT_CLEAR_MS
+}
+
+// Returns true once per sustained drift episode (then cools down). Only time
+// actually observed shifted counts; brief returns to the usual spot pause the
+// count, and DRIFT_CLEAR_MS back in place (or a gap) resets it.
+function trackSetupDrift(state, frame, nowMs) {
+  if (!frame || !frame.present || !frame.calibrated || frame.setupShifted === undefined) {
+    // Unobserved: keep the total, but neither shifted nor in-place time is
+    // credited across this gap.
+    state.driftPrevShifted = false
+    state.driftInPlaceSinceMs = 0
+    if (state.driftLastFrameMs && nowMs - state.driftLastFrameMs >= DRIFT_ABSENT_RESET_MS) resetSetupDrift(state)
+    return false
+  }
+  // A long gap in observations (camera paused, locked) restarts the episode.
+  if (state.driftLastFrameMs && nowMs - state.driftLastFrameMs >= DRIFT_ABSENT_RESET_MS) resetSetupDrift(state)
+  var stepMs = state.driftLastFrameMs ? Math.min(DRIFT_MAX_STEP_MS, Math.max(0, nowMs - state.driftLastFrameMs)) : 0
+  state.driftLastFrameMs = nowMs
+  var prevShifted = state.driftPrevShifted === true
+  state.driftPrevShifted = frame.setupShifted === true
+  if (frame.setupShifted !== true) {
+    if (!state.driftInPlaceSinceMs) state.driftInPlaceSinceMs = nowMs
+    if (nowMs - state.driftInPlaceSinceMs >= DRIFT_CLEAR_MS) state.driftShiftedMs = 0
+    return false
+  }
+  state.driftInPlaceSinceMs = 0
+  // Credit only the interval between two consecutive shifted observations.
+  if (prevShifted) state.driftShiftedMs = (Number(state.driftShiftedMs) || 0) + stepMs
+  if ((Number(state.driftShiftedMs) || 0) < DRIFT_SUSTAIN_MS) return false
+  if ((state.driftCooldownUntilMs || 0) > nowMs) return false
+  resetSetupDrift(state)
+  return true
+}
+
+// The cooldown starts when the user actually sees a drift prompt, so a
+// queued prompt that was dropped unseen doesn't silence the next one.
+function markDriftPromptShown(state, nowMs) {
+  state.driftCooldownUntilMs = nowMs + DRIFT_COOLDOWN_MS
+}
+
 // Sanitize dynamic strings before passing to shared tooltips/notifications.
 function sanitizeText(raw, maxLen) {
   var s = String(raw === undefined || raw === null ? "" : raw)
@@ -514,6 +610,10 @@ if (typeof module !== "undefined" && module.exports) {
     markBreakTaken: markBreakTaken,
     startStretch: startStretch,
     computeGlowState: computeGlowState,
-    sanitizeText: sanitizeText
+    sanitizeText: sanitizeText,
+    trackSetupDrift: trackSetupDrift,
+    setupBackInPlace: setupBackInPlace,
+    markDriftPromptShown: markDriftPromptShown,
+    resetSetupDrift: resetSetupDrift
   }
 }

@@ -6,7 +6,8 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 
-// Sleek, translucent floating prompt shown on top after boot or wake from sleep
+// Sleek, translucent floating prompt shown on top after boot, wake from sleep,
+// or when the camera setup has moved since calibration
 // so laptop users can re-zero their posture baseline in 2 seconds with one click.
 // Clicks outside the card pass straight through (mask: Region { item: card }).
 Item {
@@ -22,8 +23,10 @@ Item {
   property bool opened: false
   property string stage: "prompt"   // prompt | capturing | saved | error
   property string statusMessage: ""
+  property string reason: "wake"   // wake | drift
 
-  function showPrompt() {
+  function showPrompt(why) {
+    reason = why === "drift" ? "drift" : "wake"
     stage = "prompt"
     statusMessage = ""
     opened = true
@@ -143,7 +146,8 @@ Item {
                 ? tr.t("wake.capturingBody").arg(
                     Commons.I18n.formatNumber(Math.max(1, Math.ceil(root.service ? root.service.calibrationRemainingSec : 2)))
                   )
-                : (root.statusMessage !== "" ? root.statusMessage : tr.t("wake.body"))
+                : (root.statusMessage !== "" ? root.statusMessage
+                   : tr.t(root.reason === "drift" ? "wake.driftBody" : "wake.body"))
               color: Qt.darker(Commons.Color.popups.text, 1.35)
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall

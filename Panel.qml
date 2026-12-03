@@ -823,7 +823,9 @@ Panel {
 
                 delegate: Column {
                   required property var modelData
-                  readonly property var m: root.svc && root.svc.liveMeters && root.svc.liveMeters[modelData.key]
+                  // Missing meters (e.g. facing another screen) show "—", not 0.
+                  readonly property bool available: !!(root.svc && root.svc.liveMeters && root.svc.liveMeters[modelData.key])
+                  readonly property var m: available
                     ? root.svc.liveMeters[modelData.key]
                     : { score: 0, value: 0, unit: "%" }
                   readonly property real score: Number(m.score) || 0
@@ -846,7 +848,7 @@ Panel {
                     }
 
                     PlainText {
-                      text: m.unit === "deg"
+                      text: !available ? "—" : m.unit === "deg"
                         ? strings.t("stats.degrees").arg(Commons.I18n.formatNumber(m.value, 1))
                         : strings.t("stats.percent").arg(Commons.I18n.formatNumber(m.value, 0))
                       color: score >= 0.95 ? barColor : root.dim
