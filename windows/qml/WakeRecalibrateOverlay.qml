@@ -22,6 +22,11 @@ Item {
   property string stage: "prompt"   // prompt | capturing | saved | error
   property string statusMessage: ""
   property string reason: "wake"   // wake | drift
+  // With both modes calibrated the active mode may be the wrong guess (a
+  // moved setup can keep auto-detection stuck in "seated" while standing),
+  // so the user picks which baseline to update instead.
+  readonly property bool pickMode: !!(service && service.baselines
+    && service.baselines.seated && service.baselines.standing)
   property var area: ({ x: 0, y: 0, width: 0, height: 0 })
 
   function open() {
@@ -145,7 +150,8 @@ Item {
               text: root.stage === "capturing"
                 ? tr.t("wake.capturingBody").arg(tr.formatNumber(Math.max(1, Math.ceil(root.remainingSec))))
                 : (root.statusMessage !== "" ? root.statusMessage
-                   : tr.t(root.reason === "drift" ? "wake.driftBody" : "wake.body"))
+                   : tr.t((root.reason === "drift" ? "wake.driftBody" : "wake.body")
+                          + (root.pickMode ? "PickMode" : "")))
               color: Qt.darker(Theme.text, 1.35)
               font.family: Theme.fontFamily
               font.pixelSize: Theme.fontBodySmall
@@ -160,7 +166,26 @@ Item {
           width: parent.width
           spacing: 8
 
+          // Both baselines exist: "Sitting" / "Standing" (the chosen one
+          // becomes the active mode once saved).
+          Repeater {
+            model: root.pickMode ? ["seated", "standing"] : []
+
+            Btn {
+              required property string modelData
+              objectName: "wakePick_" + modelData
+              width: (parent.width - 16) * 0.36
+              height: 30
+              // The active mode is highlighted; either can be chosen.
+              primary: !!root.service && root.service.postureMode === modelData
+              bold: true
+              text: tr.t(modelData === "standing" ? "wake.recalibrateStanding" : "wake.recalibrateSeated")
+              onClicked: root.startQuickCapture(modelData)
+            }
+          }
+
           Rectangle {
+            visible: !root.pickMode
             width: (parent.width - 8) * 0.62
             height: 30
             radius: 6
@@ -186,7 +211,7 @@ Item {
           }
 
           Rectangle {
-            width: (parent.width - 8) * 0.38
+            width: root.pickMode ? (parent.width - 16) * 0.28 : (parent.width - 8) * 0.38
             height: 30
             radius: 6
             color: skipMouse.containsMouse ? Theme.alpha(Theme.text, 0.16) : Theme.alpha(Theme.text, 0.08)

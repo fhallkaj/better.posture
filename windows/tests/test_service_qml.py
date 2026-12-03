@@ -542,6 +542,50 @@ class ServiceQmlTests(unittest.TestCase):
         self.assertEqual(overlay.property("stage"), "capturing")
         self.assertEqual(self.worker.last("start_calibration")["durationSec"], 2.0)
 
+    def test_wake_prompt_asks_which_baseline_when_both_exist(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        overlay = self.root.findChild(QObject, "wakeOverlay")
+        self.root.setProperty("baselines", {"seated": GOOD_BASELINE})
+        self.assertIs(overlay.property("pickMode"), False)
+        self.root.setProperty("baselines", {"seated": GOOD_BASELINE, "standing": GOOD_BASELINE})
+        self.assertIs(overlay.property("pickMode"), True)
+        self.assertEqual(self.root.property("postureMode"), "seated")
+        self.command("testWakePrompt")
+        self.spin(20)
+        # Click the visible "Standing" button (Sitting is the active mode).
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtTest import QTest
+
+        window = [w for w in self.windows_named("wakeWindow") if w.isVisible()][0]
+        from PySide6.QtQuick import QQuickItem
+
+        def find_item(item, name):
+            if item.objectName() == name:
+                return item
+            for child in item.childItems():
+                found = find_item(child, name)
+                if found is not None:
+                    return found
+            return None
+
+        top = window.findChild(QQuickItem)
+        while top.parentItem() is not None:
+            top = top.parentItem()
+        button = find_item(top, "wakePick_standing")
+        self.assertIsNotNone(button)
+        self.assertTrue(button.isVisible())
+        center = button.mapToScene(QPointF(button.width() / 2, button.height() / 2))
+        QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                         QPoint(int(center.x()), int(center.y())))
+        self.assertEqual(self.worker.last("start_calibration")["mode"], "standing")
+        self.worker.emit_msg({"type": "calibration_saved", "captureId": self.root.property("_calibrationId"),
+                              "mode": "standing", "baseline": GOOD_BASELINE, "warnings": []})
+        self.spin(20)
+        self.assertEqual(self.root.property("postureMode"), "standing")
+
     def test_wake_prompt_shows_a_rejected_capture(self):
         self.load()   # detector not ready: the capture is refused
         overlay = self.root.findChild(QObject, "wakeOverlay")

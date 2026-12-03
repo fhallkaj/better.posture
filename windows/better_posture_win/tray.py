@@ -123,7 +123,10 @@ class Tray(QObject):
             self.mode_actions[key] = act
 
         self._action(m, "Calibrate…", "calibrate")
-        self._action(m, "Quick recalibrate (2 s)", "quickCalibrate")
+        # Explicit mode: the active one can be a wrong guess after the setup moved.
+        quick = m.addMenu("Quick recalibrate (2 s)")
+        self._action(quick, "Sitting", "quickCalibrate", "seated")
+        self._action(quick, "Standing", "quickCalibrate", "standing")
         self._action(m, "Mark break taken", "markBreak")
         m.addSeparator()
         self.retry_action = self._action(m, "Restart detector", "retry")
