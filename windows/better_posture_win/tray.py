@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict
 
-from PySide6.QtCore import QObject, QRectF, Qt, QTimer
+from PySide6.QtCore import QMetaObject, QObject, QRectF, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
@@ -65,6 +65,7 @@ class Tray(QObject):
         self.menu = QMenu()
         self._build_menu()
         self.tray.setContextMenu(self.menu)
+        self.tray.activated.connect(self._on_activated)
 
         self._timer = QTimer(self)
         self._timer.setInterval(1000)
@@ -103,6 +104,7 @@ class Tray(QObject):
         self.status_action = m.addAction("Posture")
         self.status_action.setEnabled(False)
         m.addSeparator()
+        self._action(m, "Open dashboard", "show")
         self.pause_action = self._action(m, "Pause", "toggle")
 
         snooze = m.addMenu("Snooze")
@@ -120,8 +122,8 @@ class Tray(QObject):
             act.triggered.connect(self._cmd("mode", key))
             self.mode_actions[key] = act
 
-        calibrate = m.addAction("Calibrate now…")
-        calibrate.triggered.connect(self._calibrate)
+        self._action(m, "Calibrate…", "calibrate")
+        self._action(m, "Quick recalibrate (2 s)", "quickCalibrate")
         self._action(m, "Mark break taken", "markBreak")
         m.addSeparator()
         self.retry_action = self._action(m, "Restart detector", "retry")
@@ -133,23 +135,12 @@ class Tray(QObject):
         icon = QSystemTrayIcon.MessageIcon.Information if ok else QSystemTrayIcon.MessageIcon.Warning
         self.tray.showMessage("Posture", message, icon, 5000)
 
-    def _calibrate(self) -> None:
-        mode = str(self._prop("postureMode", "seated"))
-
-        def done(result: str) -> None:
-            if result.startswith("quickCalibrating:"):
-                posture = "standing" if result.endswith(":standing") else "seated"
-                self.tray.showMessage(
-                    "Posture",
-                    "Hold your upright %s posture for 2 seconds…" % posture,
-                    QSystemTrayIcon.MessageIcon.Information,
-                    3000,
-                )
-            else:
-                reason = result.split(":", 1)[1].strip() if ":" in result else result
-                self.tray.showMessage("Posture", reason or "Calibration could not start", QSystemTrayIcon.MessageIcon.Warning, 5000)
-
-        self._host.dispatch("quickCalibrate", mode, done)
+    def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        # Left click opens / closes the dashboard; the
+        # context menu stays on the right button.
+        # A double click also emits Trigger first, so only Trigger toggles.
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            QMetaObject.invokeMethod(self._root, "togglePanel")
 
     # ---- state
 

@@ -63,6 +63,15 @@ Item {
   // Calibration & live preview bridge
   property bool calibrationOpen: false
   property bool calibrationRunning: false
+  // A start_calibration was sent and its outcome is still expected. Worker
+  // calibration messages are ignored otherwise: after a cancel (which the
+  // worker doesn't confirm) a late start/progress/result must not revive or
+  // commit the abandoned capture.
+  property bool _calibrationRequested: false
+  property int _calibrationId: 0      // id of the requested capture (echoed by the worker)
+  function isCurrentCapture(captureId) {
+    return _calibrationRequested && Number(captureId) === _calibrationId
+  }
   property string calibrationMode: "seated"
   property real calibrationRemainingSec: 0
   property int calibrationSamples: 0
@@ -202,7 +211,11 @@ Item {
     for (var k in settings) next[k] = settings[k]
     next[key] = value
     settings = Model.mergeSettings(next)
-    host.saveSettings(JSON.stringify(settings))
+    // While settings recovery is pending the unreadable file stays untouched
+    // (so monitoring stays paused across restarts); the change is kept in
+    // memory and written when the user resumes (recoverSettings).
+    if (!_settingsRecoveryPending && !host.saveSettings(JSON.stringify(settings)))
+      host.notify(false, "Settings could not be saved — this change lasts until better.posture restarts")
     sendWorkerConfig()
     refreshGlow()
   }
@@ -273,7 +286,14 @@ Item {
     return true
   }
 
+  // An explicit pause or snooze also ends a guided calibration: its live
+  // preview keeps the camera on regardless of the pause.
+  function endCalibrationForPause() {
+    if (calibrationOpen) closeCalibration()
+  }
+
   function setPaused(paused) {
+    if (paused) endCalibrationForPause()
     manualPaused = !!paused
     if (!manualPaused) confirmSettingsRecovery()
     if (!manualPaused) snoozeUntilMs = 0
@@ -291,6 +311,7 @@ Item {
       snoozeUntilMs = 0
       confirmSettingsRecovery()
     } else {
+      endCalibrationForPause()
       _settingsRecoveryError = ""
       manualPaused = true
     }
@@ -300,6 +321,7 @@ Item {
 
   function snoozeMinutes(minutes) {
     var mins = Math.max(1, Number(minutes) || 15)
+    endCalibrationForPause()
     // Deadline first: clearing the pause first would briefly unpause the camera.
     snoozeUntilMs = Date.now() + mins * 60 * 1000
     manualPaused = false
@@ -310,6 +332,7 @@ Item {
   }
 
   function snoozeUntilTomorrow() {
+    endCalibrationForPause()
     var d = new Date()
     d.setHours(24, 0, 0, 0)
     snoozeUntilMs = d.getTime()
@@ -345,8 +368,19 @@ Item {
     return saved
   }
 
+  // Returns "" when calibration opened, otherwise why not (the caller tells
+  // the user: a tray/CLI command replies, the dashboard notifies). Opening lifts a
+  // manual pause (the preview needs the camera), so it must not bypass the
+  // settings-recovery pause.
   function openCalibration(modeName) {
+    // Switching modes now would file the running capture under the new one.
+    if (calibrationRunning) return "A calibration is already in progress"
+    if (_settingsRecoveryPending) return "Settings could not be read — resume monitoring from the tray first"
+    // Already open with a capture awaiting review: keep it for Keep / Retake.
+    if (calibrationOpen && pendingBaseline) return ""
     calibrationMode = modeName === "standing" ? "standing" : "seated"
+    pendingBaseline = null          // a new session drops an unreviewed capture
+    pendingBaselineWarnings = []
     calibrationNotice = ""
     calibrationNoticeError = false
     _framingGoodSinceMs = 0
@@ -362,6 +396,7 @@ Item {
     }
     sendWorkerCommand({ cmd: "set_preview", enabled: true })
     refreshGlow()
+    return ""
   }
 
   function closeCalibration() {
@@ -372,6 +407,7 @@ Item {
     if (calibrationRunning) {
       sendWorkerCommand({ cmd: "cancel_calibration" })
     }
+    _calibrationRequested = false
     calibrationRunning = false
     calibrationOpen = false
     previewFrameUrl = ""
@@ -430,7 +466,7 @@ Item {
     if (!calibrationOpen) {
       // Headless (wake) capture: never commit a questionable baseline silently.
       // Windows: no review screen yet; point at the tray's quick capture.
-      var msg = texts[0] + " — hold your usual upright posture and choose “Calibrate now…” in the tray to retake"
+      var msg = texts[0] + " — hold your usual upright posture and choose “Calibrate…” in the tray to retake"
       if (wakeOverlay.opened) wakeOverlay.showResult(false, msg)
       return
     }
@@ -468,8 +504,11 @@ Item {
     return ""
   }
 
+  // A rejection means no new capture started. One already running keeps its
+  // state and its progress card (clearing calibrationRunning here would let
+  // a second capture start over it).
   function rejectCalibration(reason) {
-    calibrationRunning = false
+    if (calibrationRunning) return
     calibrationNoticeError = true
     calibrationNotice = reason
     if (wakeOverlay.opened) wakeOverlay.showResult(false, reason)
@@ -487,7 +526,9 @@ Item {
     calibrationSamples = 0
     calibrationNotice = ""
     calibrationNoticeError = false
-    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 3.0, preview: true })
+    _calibrationRequested = true
+    _calibrationId++
+    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 3.0, preview: true, captureId: _calibrationId })
   }
 
   // Headless capture has no preview override, so a pause that quick
@@ -496,6 +537,8 @@ Item {
   function quickCalibrateBlockedReason() {
     var blocked = calibrationBlockedReason()
     if (blocked !== "") return blocked
+    // A headless capture would replace the guided session's preview capture.
+    if (calibrationOpen) return "Finish or cancel the open calibration first"
     if (_settingsRecoveryPending) return "Settings could not be read — resume monitoring from the tray first"
     if (!settings.enabled || depsMissing || isUserIdle) return "Monitoring is paused — resume it first"
     return ""
@@ -517,7 +560,9 @@ Item {
     calibrationSamples = 0
     calibrationNotice = ""
     calibrationNoticeError = false
-    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 2.0, preview: false })
+    _calibrationRequested = true
+    _calibrationId++
+    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 2.0, preview: false, captureId: _calibrationId })
     return ""
   }
 
@@ -591,6 +636,7 @@ Item {
     _lastFrameMs = 0
     workerStableTimer.stop()
     // Any in-flight capture died with the worker (crash or requested restart).
+    _calibrationRequested = false
     if (calibrationRunning) {
       calibrationRunning = false
       calibrationNoticeError = true
@@ -858,12 +904,15 @@ Item {
     }
 
     if (type === "calibration_started") {
+      if (!isCurrentCapture(msg.captureId)) return
       calibrationRunning = true
       calibrationMode = String(msg.mode || calibrationMode)
       return
     }
 
     if (type === "calibration_saved") {
+      if (!isCurrentCapture(msg.captureId)) return
+      _calibrationRequested = false
       calibrationRunning = false
       var savedMode = String(msg.mode || "seated")
       if (msg.baseline && typeof msg.baseline === "object") {
@@ -878,6 +927,8 @@ Item {
     }
 
     if (type === "calibration_failed") {
+      if (!isCurrentCapture(msg.captureId)) return
+      _calibrationRequested = false
       calibrationRunning = false
       calibrationNoticeError = true
       calibrationNotice = Model.sanitizeText(msg.reason || "Calibration failed", 140)
@@ -917,7 +968,7 @@ Item {
       }
       // The frame that finishes a capture still carries "calibrating" and can
       // arrive after calibration_saved; only a live countdown means running.
-      if (msg.calibrating && Number(msg.calibrating.remainingSec) > 0) {
+      if (msg.calibrating && isCurrentCapture(msg.calibrating.captureId) && Number(msg.calibrating.remainingSec) > 0) {
         calibrationRunning = true
         calibrationRemainingSec = Number(msg.calibrating.remainingSec) || 0
         calibrationSamples = Number(msg.calibrating.samples) || 0
@@ -989,7 +1040,16 @@ Item {
     refreshGlow()
   }
 
-  onOverlaySuppressedChanged: refreshGlow()
+  onOverlaySuppressedChanged: {
+    refreshGlow()
+    // A reminder must not stay on top of a presentation, a recording or a pause.
+    if (overlaySuppressed) {
+      breakPill.dismiss()
+      // An unanswered recalibrate prompt goes too (a capture in progress
+      // keeps its card so its result is still shown).
+      if (wakeOverlay.opened && wakeOverlay.stage === "prompt") wakeOverlay.dismiss()
+    }
+  }
 
   Connections {
     target: worker
@@ -1197,6 +1257,15 @@ Item {
     service: root
   }
 
+  Dashboard {
+    id: dashboard
+    svc: root
+  }
+
+  // Dashboard popup (tray icon click, "show", "calibrate").
+  function openPanel() { dashboard.openPanel() }
+  function togglePanel() { dashboard.togglePanel() }
+
   // ------------------------------------------------------- tray / CLI commands
 
   // Commands from the tray menu and the CLI (better-posture <command> [arg]).
@@ -1230,6 +1299,28 @@ Item {
       return postureMode
     case "markBreak":
       return markBreakTaken() ? "ok" : "error: break recorded but stats could not be saved"
+    case "show":
+      openPanel()
+      return "shown"
+    case "calibrate":
+      if (a !== "" && a !== "seated" && a !== "standing") return "error: mode must be 'seated' or 'standing'"
+      var calMode = a === "" ? postureMode : a
+      var calBlocked = openCalibration(calMode)
+      if (calBlocked !== "") return "rejected:" + calBlocked
+      openPanel()
+      return "calibrating:" + calibrationMode   // a pending review keeps its own mode
+    case "testGlow":
+      var glow = (a === "red" || a === "break_cyan" || a === "stretch_green") ? a : "amber"
+      testGlowOverride = glow
+      testGlowTimer.restart()
+      return "testing:" + glow
+    case "testEye":
+      triggerPill({ type: "pill", kind: "eye", durationSec: 20 })
+      return overlaySuppressed ? "rejected:reminders are paused right now" : "ok"
+    case "testWakePrompt":
+      if (calibrationRunning) return "rejected:a calibration is in progress"
+      wakeOverlay.showPrompt("wake")
+      return "ok"
     case "stretch":
       if (overlaySuppressed) return "rejected:reminders are paused right now"
       triggerPill({ type: "pill", kind: "stretch", durationSec: 30 })

@@ -125,7 +125,9 @@ Column {
         MouseArea {
           anchors.fill: parent
           cursorShape: Qt.PointingHandCursor
-          enabled: !root.running
+          // Fixed while a capture runs or awaits review ("Keep anyway" saves
+          // the reviewed capture under its own mode).
+          enabled: !root.running && !(root.service && root.service.pendingBaseline)
           onClicked: if (root.service) root.service.calibrationMode = modelData.id
         }
       }

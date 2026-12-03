@@ -19,16 +19,21 @@ COMMANDS = {
     "resume": "Resume monitoring",
     "snooze": "Snooze for N minutes (default 15) or 'tomorrow'",
     "mode": "Switch baseline: seated | standing",
+    "show": "Open the dashboard",
+    "calibrate": "Open guided calibration: seated | standing (default: current mode)",
     "quickCalibrate": "Hands-free 2-second recalibration",
     "markBreak": "Mark a sitting break as taken",
     "stretch": "Start a 30-second stretch",
     "retry": "Restart the posture detector",
+    "testGlow": "Preview the edge glow: amber | red | break_cyan | stretch_green",
+    "testEye": "Preview the 20-20-20 eye break reminder",
+    "testWakePrompt": "Preview the recalibration prompt",
     "status": "JSON status and today's stats",
     "quit": "Quit better.posture",
 }
 
 # (min, max) arguments per command; anything not listed takes none.
-COMMAND_ARITY = {"snooze": (0, 1), "mode": (1, 1), "quickCalibrate": (0, 1)}
+COMMAND_ARITY = {"snooze": (0, 1), "mode": (1, 1), "quickCalibrate": (0, 1), "calibrate": (0, 1), "testGlow": (0, 1)}
 
 
 def valid_arity(cmd: str, nargs: int) -> bool:

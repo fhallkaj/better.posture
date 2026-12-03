@@ -160,6 +160,23 @@ class WorkerCaptureGateTests(unittest.TestCase):
         self.configure(captureAllowed=True)
         self.assertTrue(self.w.capture_permitted())
 
+    def test_calibration_messages_carry_the_capture_id(self):
+        self.configure(paused=False, captureAllowed=True)
+        self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "preview": True, "captureId": 7})
+        started = [m for m in self.emitted if m.get("type") == "calibration_started"]
+        self.assertEqual(started[-1]["captureId"], 7)
+        self.w._abort_calibration("x")
+        self.assertEqual(self.failures()[-1]["captureId"], 7)
+        self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "preview": True, "captureId": 8})
+        self.w._handle_command({"cmd": "cancel_calibration"})
+        self.assertIsNone(self.w.calibration_id)
+        for bad in (True, "9", -1, 2.5):
+            self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "preview": True, "captureId": bad})
+            self.assertIsNone(self.w.calibration_id, bad)
+        self.configure(captureAllowed=False)
+        self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "captureId": 9})
+        self.assertEqual(self.failures()[-1]["captureId"], 9)  # refused at start
+
     def test_headless_calibration_rejected_under_soft_pause(self):
         self.configure(paused=True, captureAllowed=True)
         self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "preview": False})

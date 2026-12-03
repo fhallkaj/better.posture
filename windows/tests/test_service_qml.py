@@ -241,27 +241,32 @@ class ServiceQmlTests(unittest.TestCase):
         def last_calibration():
             return json.loads(self.command("status"))["context"]["lastCalibration"]
 
+        overlay = self.root.findChild(QObject, "wakeOverlay")
         self.command("quickCalibrate", "seated")
         self.assertEqual(last_calibration()["state"], "capturing")
-        self.worker.emit_msg({"type": "calibration_failed", "mode": "seated", "reason": "Not enough clear frames"})
-        self.assertEqual(notices, [(False, "Not enough clear frames")])
+        self.assertEqual((overlay.property("opened"), overlay.property("stage")), (True, "capturing"))
+        self.worker.emit_msg({"type": "calibration_failed", "captureId": self.root.property("_calibrationId"), "mode": "seated", "reason": "Not enough clear frames"})
+        self.assertEqual((overlay.property("stage"), overlay.property("statusMessage")), ("error", "Not enough clear frames"))
         self.assertEqual((last_calibration()["state"], last_calibration()["message"]), ("failed", "Not enough clear frames"))
         self.command("quickCalibrate", "seated")
-        self.worker.emit_msg({"type": "calibration_saved", "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
+        self.worker.emit_msg({"type": "calibration_saved", "captureId": self.root.property("_calibrationId"), "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
         self.spin(20)
-        self.assertEqual(len(notices), 2)
-        self.assertTrue(notices[1][0])
+        self.assertEqual(overlay.property("stage"), "saved")
         self.assertEqual((last_calibration()["state"], last_calibration()["mode"]), ("saved", "seated"))
+        self.assertEqual(notices, [])  # shown on the overlay, not as tray balloons
 
-    def test_reminders_reach_the_user_without_a_pill_window(self):
-        notices = []
-        self.host.attach_notice_receiver(lambda ok, msg: notices.append(msg))
+    def test_reminders_show_the_break_pill(self):
         self.load()
         self.probe()
         self.worker.emit_msg({"type": "status", "status": "running"})
         self.root.triggerPill({"type": "pill", "kind": "hydration", "durationSec": 6})
-        self.assertEqual(len(notices), 1)
-        self.assertIn("—", notices[0])
+        pill = self.root.findChild(QObject, "breakPill")
+        self.assertIs(pill.property("opened"), True)
+        self.assertEqual((pill.property("kind"), pill.property("remainingSeconds")), ("hydration", 6))
+        self.command("pause")
+        pill.dismiss()
+        self.root.triggerPill({"type": "pill", "kind": "eye", "durationSec": 20})
+        self.assertIs(pill.property("opened"), False)  # suppressed while paused
 
     def test_resume_reports_the_effective_status(self):
         self.locked = True
@@ -288,7 +293,10 @@ class ServiceQmlTests(unittest.TestCase):
         self.worker.emit_msg({"type": "frame", "ts": now, "sentAt": now, "present": True, "framingOk": True,
                               "mode": "seated", "calibrated": True})
         self.root.maybeShowWakePrompt()
-        self.assertTrue(any("Calibrate now" in n for n in notices), notices)
+        overlay = self.root.findChild(QObject, "wakeOverlay")
+        self.assertEqual((overlay.property("opened"), overlay.property("stage"), overlay.property("reason")),
+                         (True, "prompt", "wake"))
+        self.assertEqual(notices, [])
 
     def test_stretch_rejected_while_suppressed(self):
         self.load()
@@ -299,11 +307,248 @@ class ServiceQmlTests(unittest.TestCase):
         self.load()
         self.assertTrue(self.command("quickCalibrate").startswith("rejected:"))
 
-    def test_commands_without_ui_are_not_acknowledged(self):
+    def test_ui_commands(self):
         self.load()
-        for cmd in ("calibrate", "show", "testGlow", "testEye", "testWakePrompt"):
-            self.assertTrue(self.command(cmd, "seated").startswith("error"), cmd)
-        self.assertFalse(self.root.property("calibrationOpen"))
+        dashboard = self.root.findChild(QObject, "dashboard")
+        self.assertIsNotNone(dashboard)
+        self.assertEqual(self.command("show"), "shown")
+        self.assertIs(dashboard.property("visible"), True)
+        self.assertEqual(self.command("calibrate", "standing"), "calibrating:standing")
+        self.assertIs(self.root.property("calibrationOpen"), True)
+        self.assertEqual(self.root.property("calibrationMode"), "standing")
+        self.assertTrue(self.command("calibrate", "lying").startswith("error"))
+        # Hiding the dashboard ends calibration, as closing the Omarchy panel does.
+        dashboard.setProperty("visible", False)
+        self.spin(10)
+        self.assertIs(self.root.property("calibrationOpen"), False)
+        self.assertEqual(self.command("testGlow", "red"), "testing:red")
+        glow = self.root.findChild(QObject, "edgeGlow")
+        self.assertEqual(glow.property("glowMode"), "red")
+        self.assertIs(glow.property("active"), True)
+        self.assertEqual(self.command("testGlow", "bogus"), "testing:amber")
+        self.assertEqual(self.command("testWakePrompt"), "ok")
+        self.assertIs(self.root.findChild(QObject, "wakeOverlay").property("opened"), True)
+        self.probe()
+        self.assertEqual(self.command("testEye"), "ok")
+        pill = self.root.findChild(QObject, "breakPill")
+        self.assertEqual(pill.property("kind"), "eye")
+        self.command("pause")  # suppression starts: the reminder goes away
+        self.assertIs(pill.property("opened"), False)
+
+    def windows_named(self, name):
+        from PySide6.QtGui import QGuiApplication
+
+        return [w for w in QGuiApplication.topLevelWindows() if w.objectName() == name]
+
+    def test_install_command_targets_the_worker_interpreter(self):
+        import sys
+
+        self.assertIn(sys.executable, self.host.installCommand())
+        with mock.patch.object(paths, "is_frozen", return_value=True):
+            self.assertEqual(self.host.installCommand(), "")
+        with mock.patch.object(sys, "executable", r"C:\Users\A&B's $x\python.exe"):
+            self.assertTrue(self.host.installCommand().startswith("& 'C:\\Users\\A&B''s $x\\python.exe' -m pip"))
+
+    def test_overlay_windows_really_appear(self):
+        self.load()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.root.triggerPill({"type": "pill", "kind": "eye", "durationSec": 20})
+        self.command("testWakePrompt")
+        self.command("testGlow", "amber")
+        self.spin(50)
+        for name, count in (("pillWindow", 1), ("wakeWindow", 1), ("glowEdge", 4)):
+            shown = [w for w in self.windows_named(name) if w.isVisible()]
+            self.assertEqual(len(shown), count, name)
+            for w in shown:
+                self.assertGreater(w.width() * w.height(), 0, name)
+        # Reminder and glow windows never take focus or (glow) mouse input.
+        from PySide6.QtCore import Qt
+
+        for w in self.windows_named("glowEdge"):
+            self.assertTrue(w.flags() & Qt.WindowType.WindowTransparentForInput)
+            self.assertTrue(w.flags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.assertTrue(self.windows_named("pillWindow")[0].flags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+
+    def test_pause_or_snooze_ends_guided_calibration(self):
+        self.load()
+        self.ready()
+        self.probe()
+        for cmd, arg in (("pause", ""), ("toggle", ""), ("snooze", "15"), ("snooze", "tomorrow")):
+            self.command("resume")
+            self.assertTrue(self.command("calibrate").startswith("calibrating:"))
+            self.command(cmd, arg)
+            self.assertIs(self.root.property("calibrationOpen"), False, cmd + arg)
+            self.assertIs(self.worker.last("set_preview")["enabled"], False, cmd + arg)
+            self.assertIs(self.worker.last("configure")["paused"], True, cmd + arg)
+
+    def test_guided_calibration_does_not_switch_a_running_capture(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.command("calibrate", "seated")
+        self.root.startCalibrationCapture("seated")
+        self.assertTrue(self.command("calibrate", "standing").startswith("rejected:"))
+        self.assertEqual(self.root.property("calibrationMode"), "seated")
+
+    def test_quick_capture_cannot_replace_a_running_or_guided_one(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        overlay = self.root.findChild(QObject, "wakeOverlay")
+        self.command("quickCalibrate", "seated")
+        self.assertTrue(self.command("testWakePrompt").startswith("rejected:"))
+        self.assertTrue(self.command("quickCalibrate", "seated").startswith("rejected:"))
+        overlay.startQuickCapture("")  # e.g. a stale prompt button
+        self.assertIs(self.root.property("calibrationRunning"), True)  # still the first capture
+        self.assertEqual(overlay.property("stage"), "capturing")
+        self.worker.emit_msg({"type": "calibration_failed", "captureId": self.root.property("_calibrationId"), "mode": "seated", "reason": "x"})
+        self.command("calibrate", "seated")
+        self.assertTrue(self.command("quickCalibrate", "seated").startswith("rejected:"))  # guided session open
+
+    def test_glow_follows_screen_changes(self):
+        self.load()
+        self.command("testGlow", "red")
+        glow = self.root.findChild(QObject, "edgeGlow")
+        real = self.host.screenGeometry(False)
+        glow.setProperty("geo", {"x": 0, "y": 0, "width": 10, "height": 10})  # stale rectangle
+        self.host.screenChanged.emit()
+        self.spin(10)
+        geo = glow.property("geo")
+        geo = geo.toVariant() if hasattr(geo, "toVariant") else geo
+        self.assertEqual(geo["width"], real["width"])
+
+    def test_dashboard_hides_after_calibration_ends_without_focus(self):
+        self.load()
+        dashboard = self.root.findChild(QObject, "dashboard")
+        self.command("calibrate")
+        self.assertIs(dashboard.property("visible"), True)
+        self.assertIs(dashboard.isActive(), False)  # offscreen: never focused
+        self.root.closeCalibration()
+        self.spin(10)
+        self.assertIs(dashboard.property("visible"), False)
+
+    def test_dashboard_status_uses_the_service_label(self):
+        self.load()
+        self.command("show")
+        label = self.root.findChild(QObject, "dashboardStatus")
+        self.assertEqual(label.property("text"), self.root.property("statusLabel"))
+        self.assertNotIn("state.", label.property("text"))
+
+    def test_late_messages_of_a_cancelled_capture_are_ignored(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.command("calibrate", "seated")
+        self.root.startCalibrationCapture("seated")
+        self.command("pause")  # cancels the capture
+        now = time.time()
+        self.worker.emit_msg({"type": "calibration_started", "captureId": self.root.property("_calibrationId"), "mode": "seated", "durationSec": 3})
+        self.worker.emit_msg({"type": "frame", "ts": now, "sentAt": now, "present": True, "framingOk": True,
+                              "mode": "seated", "calibrated": False, "calibrating": {"remainingSec": 2, "samples": 3,
+                                                                          "captureId": self.root.property("_calibrationId")}})
+        self.worker.emit_msg({"type": "calibration_saved", "captureId": self.root.property("_calibrationId"), "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
+        self.spin(20)
+        self.assertIs(self.root.property("calibrationRunning"), False)
+        self.assertIs(self.root.property("hasSeatedBaseline"), False)  # not committed
+        self.command("resume")
+        self.assertTrue(self.command("calibrate", "seated").startswith("calibrating:"))  # not blocked
+
+    def test_result_of_a_cancelled_capture_is_not_taken_for_the_next(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.command("calibrate", "seated")
+        self.root.startCalibrationCapture("seated")
+        first = self.root.property("_calibrationId")
+        self.root.closeCalibration()  # cancel A
+        self.command("calibrate", "standing")
+        self.root.startCalibrationCapture("standing")  # B
+        self.worker.emit_msg({"type": "calibration_saved", "captureId": first, "mode": "seated",
+                              "baseline": GOOD_BASELINE, "warnings": []})
+        self.spin(20)
+        self.assertIs(self.root.property("hasSeatedBaseline"), False)  # A's late result ignored
+        self.assertIs(self.root.property("calibrationRunning"), True)  # B still running
+        self.worker.emit_msg({"type": "calibration_saved", "captureId": self.root.property("_calibrationId"),
+                              "mode": "standing", "baseline": GOOD_BASELINE, "warnings": []})
+        self.spin(20)
+        self.assertIs(self.root.property("hasStandingBaseline"), True)
+
+    def test_preference_changes_do_not_replace_unreadable_settings(self):
+        path = os.path.join(paths.config_dir(), "settings.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("not json")
+        self.load()
+        self.root.updateSetting("sensitivity", "strict")
+        with open(path) as fh:
+            self.assertEqual(fh.read(), "not json")  # still paused on the next launch
+        self.assertEqual(self.root.property("settings").toVariant()["sensitivity"], "strict")
+
+    def test_reviewed_capture_keeps_its_mode(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        self.command("calibrate", "seated")
+        self.root.startCalibrationCapture("seated")
+        self.worker.emit_msg({"type": "calibration_saved", "captureId": self.root.property("_calibrationId"), "mode": "seated", "baseline": GOOD_BASELINE,
+                              "warnings": [{"code": "headLow"}]})
+        self.assertIsNotNone(self.root.property("pendingBaseline"))
+        self.assertEqual(self.command("calibrate", "standing"), "calibrating:seated")  # reopening keeps the review
+        self.assertIsNotNone(self.root.property("pendingBaseline"))
+        self.assertEqual(self.root.property("calibrationMode"), "seated")
+        self.root.closeCalibration()
+        self.command("calibrate", "standing")  # a new session starts clean
+        self.assertIsNone(self.root.property("pendingBaseline"))
+        self.assertEqual(self.root.property("calibrationMode"), "standing")
+
+    def test_open_windows_follow_screen_changes(self):
+        self.load()
+        self.command("show")
+        self.command("testWakePrompt")
+        dashboard = self.root.findChild(QObject, "dashboard")
+        overlay = self.root.findChild(QObject, "wakeOverlay")
+        stale = {"x": 0, "y": 0, "width": 10, "height": 10}
+        dashboard.setProperty("area", stale)
+        overlay.setProperty("area", stale)
+        self.host.screenChanged.emit()
+        self.spin(10)
+        real = self.host.screenGeometry(True)
+        for obj in (dashboard, overlay):
+            area = obj.property("area")
+            area = area.toVariant() if hasattr(area, "toVariant") else area
+            self.assertEqual(area["width"], real["width"])
+
+    def test_suppression_dismisses_an_unanswered_wake_prompt(self):
+        self.load()
+        overlay = self.root.findChild(QObject, "wakeOverlay")
+        self.command("testWakePrompt")
+        self.command("pause")
+        self.assertIs(overlay.property("opened"), False)
+
+    def test_wake_prompt_button_starts_a_quick_capture(self):
+        self.load()
+        self.ready()
+        self.probe()
+        self.worker.emit_msg({"type": "status", "status": "running"})
+        overlay = self.root.findChild(QObject, "wakeOverlay")
+        self.command("testWakePrompt")
+        overlay.startQuickCapture("")
+        self.assertEqual(overlay.property("stage"), "capturing")
+        self.assertEqual(self.worker.last("start_calibration")["durationSec"], 2.0)
+
+    def test_wake_prompt_shows_a_rejected_capture(self):
+        self.load()   # detector not ready: the capture is refused
+        overlay = self.root.findChild(QObject, "wakeOverlay")
+        self.command("testWakePrompt")
+        overlay.startQuickCapture("")
+        self.assertEqual(overlay.property("stage"), "error")
+        self.assertNotEqual(overlay.property("statusMessage"), "")
 
     def test_status_and_pause_commands(self):
         self.load()
@@ -326,7 +571,8 @@ class ServiceQmlTests(unittest.TestCase):
     def test_saved_baseline_is_persisted(self):
         self.load()
         self.ready()
-        self.worker.emit_msg({"type": "calibration_saved", "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
+        self.root.setProperty("_calibrationRequested", True)  # a capture was started
+        self.worker.emit_msg({"type": "calibration_saved", "captureId": self.root.property("_calibrationId"), "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
         self.spin(20)
         path = os.path.join(paths.state_dir(), "baselines.json")
         with open(path) as fh:
@@ -462,6 +708,28 @@ class ServiceQmlTests(unittest.TestCase):
         self.assertTrue(self.command("quickCalibrate").startswith("rejected:"))
         self.assertEqual(self.root.property("effectiveStatus"), "paused")
 
+    def test_guided_calibration_rejected_while_settings_recovery_pending(self):
+        path = os.path.join(paths.config_dir(), "settings.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("not json")
+        self.load()
+        self.ready()
+        self.probe()
+        self.assertTrue(self.command("calibrate").startswith("rejected:"))
+        self.assertNotEqual(self.root.openCalibration("seated"), "")  # dashboard button / shortcut
+        self.assertIs(self.root.property("calibrationOpen"), False)
+        self.assertIs(self.worker.last("configure")["paused"], True)
+        self.assertEqual(self.root.property("effectiveStatus"), "paused")
+
+    def test_failed_settings_save_is_reported(self):
+        notices = []
+        self.host.attach_notice_receiver(lambda ok, msg: notices.append(msg))
+        self.load()
+        self.host._write_blocked.add("settings")  # the next settings write fails
+        self.root.updateSetting("sensitivity", "strict")
+        self.assertTrue(any("could not be saved" in n for n in notices), notices)
+
     def test_resume_rereads_settings_once_readable_again(self):
         from better_posture_win import store
 
@@ -586,7 +854,8 @@ class ServiceQmlTests(unittest.TestCase):
         self.load()
         self.assertIs(self.root.property("pendingWakePrompt"), True)
         self.ready()
-        self.worker.emit_msg({"type": "calibration_saved", "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
+        self.root.setProperty("_calibrationRequested", True)  # a capture was started
+        self.worker.emit_msg({"type": "calibration_saved", "captureId": self.root.property("_calibrationId"), "mode": "seated", "baseline": GOOD_BASELINE, "warnings": []})
         self.spin(20)
         self.assertIs(self.root.property("pendingWakePrompt"), False)
 

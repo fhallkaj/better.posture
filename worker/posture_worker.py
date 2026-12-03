@@ -308,6 +308,13 @@ def render_calibration_preview(
     return "data:image/jpeg;base64," + b64
 
 
+def _capture_id(value: Any) -> Optional[int]:
+    """A service-chosen capture id: a plain non-negative int, else None."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**53:
+        return None
+    return value
+
+
 class PostureWorker:
     def __init__(self, model_path: str) -> None:
         self.model_path = model_path
@@ -349,6 +356,10 @@ class PostureWorker:
         self.preview_enabled = False
         self.fast_capture = False
         self.calibrating_mode: Optional[str] = None
+        # The service's id for the capture in progress, echoed on every
+        # calibration message so late messages of a cancelled capture can't be
+        # taken for a newer one.
+        self.calibration_id: Optional[int] = None
         self.calibration_samples: List[Dict[str, Any]] = []
         self.calibration_deadline: float = 0.0
 
@@ -484,6 +495,7 @@ class PostureWorker:
             return
 
         if cmd == "start_calibration":
+            capture_id = _capture_id(msg.get("captureId"))
             target_mode = str(msg.get("mode", self.mode))
             if target_mode not in ("seated", "standing"):
                 target_mode = "seated"
@@ -494,6 +506,7 @@ class PostureWorker:
                     {
                         "type": "calibration_failed",
                         "mode": target_mode,
+                        "captureId": capture_id,
                         "reason": "Monitoring is paused",
                     }
                 )
@@ -503,11 +516,13 @@ class PostureWorker:
                     {
                         "type": "calibration_failed",
                         "mode": target_mode,
+                        "captureId": capture_id,
                         "reason": "Camera is paused (screen locked or context unavailable)",
                     }
                 )
                 return
             self.calibrating_mode = target_mode
+            self.calibration_id = capture_id
             self.calibration_samples = []
             self.calibration_deadline = time.monotonic() + duration
             # Support headless quick-calibration (preview=False) as well as interactive preview
@@ -516,11 +531,12 @@ class PostureWorker:
             else:
                 self.preview_enabled = True
             self.fast_capture = True
-            emit({"type": "calibration_started", "mode": target_mode, "durationSec": duration})
+            emit({"type": "calibration_started", "mode": target_mode, "captureId": capture_id, "durationSec": duration})
             return
 
         if cmd == "cancel_calibration":
             self.calibrating_mode = None
+            self.calibration_id = None
             self.calibration_samples = []
             self.fast_capture = False
             return
@@ -622,12 +638,13 @@ class PostureWorker:
         self._emit_status("paused")
 
     def _abort_calibration(self, reason: str) -> None:
-        mode = self.calibrating_mode
+        mode, capture_id = self.calibrating_mode, self.calibration_id
         self.calibrating_mode = None
+        self.calibration_id = None
         self.calibration_samples = []
         self.fast_capture = False
         if mode:
-            emit({"type": "calibration_failed", "mode": mode, "reason": reason})
+            emit({"type": "calibration_failed", "mode": mode, "captureId": capture_id, "reason": reason})
 
     def capture_permitted(self) -> bool:
         """Single gate for opening/reading the camera.
@@ -704,8 +721,10 @@ class PostureWorker:
 
     def _finish_calibration(self) -> None:
         target_mode = self.calibrating_mode or "seated"
+        capture_id = self.calibration_id
         baseline = metrics.build_baseline(self.calibration_samples)
         self.calibrating_mode = None
+        self.calibration_id = None
         self.calibration_samples = []
         self.fast_capture = False
 
@@ -714,6 +733,7 @@ class PostureWorker:
                 {
                     "type": "calibration_failed",
                     "mode": target_mode,
+                    "captureId": capture_id,
                     "reason": "Not enough clear frames with face and shoulders visible",
                 }
             )
@@ -726,7 +746,8 @@ class PostureWorker:
             self.smoothed = None
         # A warned baseline stays inactive here: the service reviews it
         # (keep/retake) and, if kept, sends it back via configure.
-        emit({"type": "calibration_saved", "mode": target_mode, "baseline": baseline, "warnings": warnings})
+        emit({"type": "calibration_saved", "mode": target_mode, "captureId": capture_id, "baseline": baseline,
+              "warnings": warnings})
 
     def run(self) -> None:
         ok, missing = check_dependencies()
@@ -864,6 +885,7 @@ class PostureWorker:
                 self._collect_calibration_sample(feats, remaining)
                 payload["calibrating"] = {
                     "mode": self.calibrating_mode,
+                    "captureId": self.calibration_id,
                     "remainingSec": round(remaining, 2),
                     "samples": len(self.calibration_samples),
                 }

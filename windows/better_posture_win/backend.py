@@ -37,6 +37,8 @@ class Host(QObject):
     command = Signal(int, str, str)
     # (ok, message) from QML for the user (e.g. a headless calibration result).
     notice = Signal(bool, str)
+    # The primary screen or its (available) geometry changed.
+    screenChanged = Signal()
 
     def __init__(self, parent: Optional[QObject] = None) -> None:
         super().__init__(parent)
@@ -47,6 +49,23 @@ class Host(QObject):
         # Notices raised before the tray is listening (e.g. during QML load).
         self._held_notices: List[tuple] = []
         self._notice_receiver_ready = False
+        self._watch_screens()
+
+    def _watch_screens(self) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        app = QGuiApplication.instance()
+        if not isinstance(app, QGuiApplication):
+            return
+
+        def watch(screen) -> None:
+            screen.geometryChanged.connect(self.screenChanged)
+            screen.availableGeometryChanged.connect(self.screenChanged)
+
+        for screen in app.screens():
+            watch(screen)
+        app.screenAdded.connect(watch)
+        app.primaryScreenChanged.connect(self.screenChanged)
 
     # ---- commands
 
@@ -86,6 +105,41 @@ class Host(QObject):
     @Slot()
     def quitApp(self) -> None:
         QCoreApplication.quit()
+
+    # ---- desktop
+
+    @Slot(bool, result="QVariantMap")
+    def screenGeometry(self, available: bool) -> Dict[str, int]:
+        """Primary screen rectangle (available: without the taskbar)."""
+        from PySide6.QtGui import QGuiApplication
+
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return {"x": 0, "y": 0, "width": 0, "height": 0}
+        r = screen.availableGeometry() if available else screen.geometry()
+        return {"x": r.x(), "y": r.y(), "width": r.width(), "height": r.height()}
+
+    @Slot(result=str)
+    def installCommand(self) -> str:
+        """pip command for the interpreter that runs the worker ("" when frozen)."""
+        if paths.is_frozen():
+            return ""
+        exe = sys.executable or "python"
+        # Windows terminals default to PowerShell: the call operator with a
+        # single-quoted (literal, no $ expansion) path.
+        launcher = "& '%s'" % exe.replace("'", "''")
+        packages = "onnxruntime opencv-python-headless numpy"
+        if sys.platform == "win32":
+            packages += " pygrabber"  # camera names for the camera picker
+        return launcher + " -m pip install " + packages
+
+    @Slot(str)
+    def copyText(self, text: str) -> None:
+        from PySide6.QtGui import QGuiApplication
+
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(str(text)[:500])
 
     # ---- persistence
 

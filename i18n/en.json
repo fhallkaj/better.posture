@@ -67,6 +67,8 @@
   "setup.title": "Install vision runtime",
   "setup.body": "better.posture runs 100% locally using Arch packages python-onnxruntime-cpu and python-opencv.",
   "setup.copied": "Install command copied to clipboard",
+  "setup.reinstallWindows": "The bundled vision runtime (onnxruntime, OpenCV) could not be loaded. Reinstalling better.posture repairs it.",
+  "setup.bodyWindows": "better.posture runs 100% locally. The vision runtime (onnxruntime, OpenCV) is missing from this Python install.",
   "calibrate.title": "Baseline Calibration",
   "calibrate.subtitle": "Sit or stand comfortably upright with shoulders relaxed and head stacked over your spine.",
   "calibrate.framingOk": "Framing looks good — eyes and shoulders visible",
