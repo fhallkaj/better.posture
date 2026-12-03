@@ -584,13 +584,27 @@ Item {
 
   // ------------------------------------------------------- context probe
 
+  // True from starting a lock probe until its result has been applied. A run
+  // that never reports an exit (e.g. the process failed to start) stays in
+  // flight and is failed closed by the deadline or by the next start.
+  property bool _contextProbeInFlight: false
+
   function startContextProbe() {
     if (contextProbe.running) return
+    if (_contextProbeInFlight) {
+      // Previous run ended without a result: fail closed before retrying.
+      _contextProbeInFlight = false
+      markContextProbeFailed()
+    }
+    _contextProbeInFlight = true
     _contextProbeGotResult = false
     _pendingLock = null
     _lockProbePoisoned = false
-    contextProbe.running = true
+    // Each attempt gets its own deadline, armed before starting. Restarting it
+    // can't postpone a revocation: an unfinished previous run was failed
+    // closed above.
     contextProbeDeadline.restart()
+    contextProbe.running = true
     if (!overlayProbe.running) overlayProbe.running = true
   }
 
@@ -645,6 +659,8 @@ Item {
   // it succeeded (exit 0 with a well-formed lock line) and the observation is
   // still fresh; anything else fails closed and revokes.
   function finishContextProbe(exitCode) {
+    _contextProbeInFlight = false
+    contextProbeDeadline.stop()
     var lock = _lockProbePoisoned ? null : _pendingLock
     _pendingLock = null
     _lockProbePoisoned = false
@@ -1035,10 +1051,14 @@ Item {
     interval: root.contextProbeDeadlineMs
     repeat: false
     onTriggered: {
-      if (contextProbe.running) {
+      // No successful result within the deadline, whether the probe is hung,
+      // failed to start, or exited without a signal: revoke and fail closed.
+      if (root._contextProbeInFlight || contextProbe.running) {
+        root._contextProbeInFlight = false
+        root._pendingLock = null
         root.markContextProbeFailed()
-        contextProbe.running = false
       }
+      if (contextProbe.running) contextProbe.running = false
     }
   }
 
