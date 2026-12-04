@@ -556,6 +556,9 @@ function resetSetupDrift(state) {
   state.driftPrevShifted = false
   state.driftInPlaceSinceMs = 0
   state.driftLastFrameMs = 0
+  // A lid-tilt hold also belongs to the active baseline.
+  state.tiltSinceMs = 0
+  state.tiltLastFrameMs = 0
 }
 
 // True once the setup has been observed back in place long enough to drop a
@@ -608,6 +611,27 @@ function trackSetupDrift(state, frame, nowMs) {
   return true
 }
 
+// Laptop lid tilted beyond what the worker corrects (frame.cameraTilted):
+// offer a recalibration after TILT_HOLD_MS of tilted frames, without the
+// minute-long wait drift needs (the background measurement is direct).
+// Shares the drift prompt's cooldown.
+var TILT_HOLD_MS = 5000
+var TILT_GAP_MS = 3000
+
+function trackCameraTilt(state, frame, nowMs) {
+  var last = Number(state.tiltLastFrameMs) || 0
+  state.tiltLastFrameMs = nowMs
+  if (!frame || frame.cameraTilted !== true || (last && nowMs - last > TILT_GAP_MS)) {
+    state.tiltSinceMs = frame && frame.cameraTilted === true ? nowMs : 0
+    return false
+  }
+  if (!state.tiltSinceMs) state.tiltSinceMs = nowMs
+  if (nowMs - state.tiltSinceMs < TILT_HOLD_MS) return false
+  if ((state.driftCooldownUntilMs || 0) > nowMs) return false
+  state.tiltSinceMs = 0
+  return true
+}
+
 // The cooldown starts when the user actually sees a drift prompt, so a
 // queued prompt that was dropped unseen doesn't silence the next one.
 function markDriftPromptShown(state, nowMs) {
@@ -629,6 +653,9 @@ var BASELINE_OPTIONAL_KEYS = ["eyeRollDeg", "shoulderTiltDeg"]
 function markCameraBlocked(state) {
   // Presence is unknown, not observed: status consumers read cameraBlocked.
   state.present = false
+  // A lid-tilt hold doesn't survive a shutter closure either.
+  state.tiltSinceMs = 0
+  state.tiltLastFrameMs = 0
   // No observation: an earlier alert must not resume when it reopens.
   state.postureStage = "good"
   state.primaryIssue = "none"
@@ -703,6 +730,7 @@ if (typeof module !== "undefined" && module.exports) {
     setupBackInPlace: setupBackInPlace,
     markDriftPromptShown: markDriftPromptShown,
     resetSetupDrift: resetSetupDrift,
-    markCameraBlocked: markCameraBlocked
+    markCameraBlocked: markCameraBlocked,
+    trackCameraTilt: trackCameraTilt
   }
 }

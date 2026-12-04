@@ -348,6 +348,28 @@ DISTANCE = {
 }
 
 
+# Beyond this lid tilt the correction is only approximate (and near the
+# tracker's range), so a quick recalibration is offered instead.
+TILT_PROMPT_DEG = 8.0
+_VERTICAL_KEYS = ("noseY", "eyeMidY", "shoulderMidY")
+
+
+def untilt_features(features: Dict[str, Any], dy: Optional[float]) -> Dict[str, Any]:
+    """Features with a camera-pitch shift removed from the vertical positions.
+
+    dy is the background's downward shift in square keypoint space. Ratios
+    (neck length, head/shoulder size) are unaffected by a small pitch.
+    """
+    if dy is None or not math.isfinite(dy) or dy == 0:
+        return features
+    out = dict(features)
+    for k in _VERTICAL_KEYS:
+        v = out.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            out[k] = float(v) - dy
+    return out
+
+
 def frontal_for_distance(features: Optional[Dict[str, Any]]) -> bool:
     """True when the face is square-on enough for the eye-span estimate."""
     if not features:
@@ -497,6 +519,8 @@ def suggest_posture_mode(
     features: Dict[str, Any],
     baselines: Dict[str, Dict[str, float]],
     current_mode: str,
+    features_by_mode: Optional[Dict[str, Dict[str, Any]]] = None,
+    baseline_shift_by_mode: Optional[Dict[str, float]] = None,
 ) -> str:
     """Suggest 'seated' or 'standing' when both baselines exist and geometry
     unambiguously matches the other baseline (used for sit-stand desk detection).
@@ -506,15 +530,23 @@ def suggest_posture_mode(
     if not seated or not standing:
         return current_mode
 
-    def _dist_to(base: Dict[str, float]) -> float:
-        dy = abs(float(features["shoulderMidY"]) - float(base["shoulderMidY"]))
-        dw = abs(float(features["shoulderWidth"]) - float(base["shoulderWidth"]))
-        dny = abs(float(features["noseY"]) - float(base["noseY"]))
+    # Each baseline may have been captured at a different lid angle: compare
+    # against it in its own (tilt-corrected) coordinates.
+    def _dist_to(base: Dict[str, float], mode: str) -> float:
+        f = (features_by_mode or {}).get(mode, features)
+        dy = abs(float(f["shoulderMidY"]) - float(base["shoulderMidY"]))
+        dw = abs(float(f["shoulderWidth"]) - float(base["shoulderWidth"]))
+        dny = abs(float(f["noseY"]) - float(base["noseY"]))
         return 1.2 * dy + 0.8 * dny + 1.0 * dw
 
-    d_seated = _dist_to(seated)
-    d_standing = _dist_to(standing)
-    sep = abs(float(seated["shoulderMidY"]) - float(standing["shoulderMidY"])) + abs(
+    d_seated = _dist_to(seated, "seated")
+    d_standing = _dist_to(standing, "standing")
+    # Separation in a common lid reference when both capture angles are known
+    # (each baseline minus the vertical shift its lid angle caused).
+    shifts = baseline_shift_by_mode or {}
+    s_off = shifts.get("seated", 0.0) if "standing" in shifts else 0.0
+    t_off = shifts.get("standing", 0.0) if "seated" in shifts else 0.0
+    sep = abs((float(seated["shoulderMidY"]) - s_off) - (float(standing["shoulderMidY"]) - t_off)) + abs(
         float(seated["shoulderWidth"]) - float(standing["shoulderWidth"])
     )
     if sep < 0.04:

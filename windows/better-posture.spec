@@ -168,7 +168,7 @@ a = Analysis(  # noqa: F821
     # The worker is imported from worker/ at run time; listing its modules
     # makes the analysis bundle what they import (cv2, numpy, onnxruntime).
     hiddenimports=[
-        "posture_worker", "camera", "camera_windows", "camera_linux", "metrics",
+        "posture_worker", "camera", "camera_windows", "camera_linux", "metrics", "tilt",
         "cv2", "numpy", "onnxruntime",
     ] + (["pygrabber.dshow_graph"] if sys.platform == "win32" else []),
     excludes=["tkinter", "matplotlib", "PySide6.QtWebEngineCore", "PySide6.Qt3DCore"],

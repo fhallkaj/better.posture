@@ -27,6 +27,7 @@ Item {
   // The worker reports black frames (closed privacy shutter / kill switch).
   property bool cameraBlocked: false
   property real distanceCm: 0                 // live eye-to-camera estimate, 0 = unknown
+  property var cameraTiltDeg: null            // lid tilt since the active baseline; null = unknown
   property string workerDetail: ""
   property string activeDevice: ""
   property var availableCameras: []
@@ -115,6 +116,13 @@ Item {
   // (brief gaps keep it; 8 s observed back in place drops it via the model).
   property double _lastShiftedFrameMs: 0
   property bool _latestFrameShifted: false
+  // Why a drift prompt is queued; each reason is checked (and expires)
+  // against its own evidence. A lid tilt isn't dropped by "back in place":
+  // the tilt-corrected features look in place while the lid stays tilted.
+  property bool _shiftPromptPending: false
+  property bool _tiltPromptPending: false
+  property bool _latestFrameTilted: false
+  property double _lastTiltedFrameMs: 0
   readonly property int driftPromptExpiryMs: 15000
   signal calibrationRequested(string mode)
 
@@ -604,20 +612,29 @@ Item {
   function maybeShowWakePrompt() {
     // A queued drift prompt expires once the shift hasn't been seen for a
     // while (user left, camera paused, setup back in place).
-    if (pendingDriftPrompt && Date.now() - _lastShiftedFrameMs >= driftPromptExpiryMs) pendingDriftPrompt = false
+    var nowMs = Date.now()
+    if (_shiftPromptPending && nowMs - _lastShiftedFrameMs >= driftPromptExpiryMs) _shiftPromptPending = false
+    if (_tiltPromptPending && nowMs - _lastTiltedFrameMs >= driftPromptExpiryMs) _tiltPromptPending = false
+    if (pendingDriftPrompt && !_shiftPromptPending && !_tiltPromptPending) pendingDriftPrompt = false
     if (!pendingWakePrompt && !pendingDriftPrompt) return
     if (!settings.recalibrateOnWake) {
       pendingWakePrompt = false
       pendingDriftPrompt = false
+      _tiltPromptPending = false
+      _shiftPromptPending = false
       return
     }
     if (!hasActiveBaseline || shouldPauseCamera || overlaySuppressed || calibrationOpen || wakeOverlay.opened) return
     if (!userPresent || _lastFrameLookingAway || postureStage === "elsewhere" || workerStatus !== "running") return
     var why = pendingWakePrompt ? "wake" : "drift"
-    // A drift prompt needs the setup to still look moved right now.
-    if (why === "drift" && (!_latestFrameShifted || Date.now() - _lastShiftedFrameMs > 2000)) return
+    // A drift prompt needs one of its reasons to still be visible right now.
+    var shiftNow = _shiftPromptPending && _latestFrameShifted && nowMs - _lastShiftedFrameMs <= 2000
+    var tiltNow = _tiltPromptPending && _latestFrameTilted && nowMs - _lastTiltedFrameMs <= 2000
+    if (why === "drift" && !shiftNow && !tiltNow) return
     pendingWakePrompt = false
     pendingDriftPrompt = false
+    _tiltPromptPending = false
+    _shiftPromptPending = false
     if (why === "drift") Model.markDriftPromptShown(_state, Date.now())
     wakeOverlay.showPrompt(why)
   }
@@ -648,6 +665,7 @@ Item {
     workerStableTimer.stop()
     cameraBlocked = false
     distanceCm = 0
+    cameraTiltDeg = null
     // Any in-flight capture died with the worker (crash or requested restart).
     _calibrationRequested = false
     if (calibrationRunning) {
@@ -907,6 +925,7 @@ Item {
         // No frames will replace the last readings: don't show them as live.
         framingOk = false
         distanceCm = 0
+        cameraTiltDeg = null
         liveMeters = ({})
       }
       // A (re)opened or stopped capture: earlier frames no longer describe the user.
@@ -985,8 +1004,10 @@ Item {
         _framingGoodSinceMs = 0
         _lastFrameLookingAway = false
         _latestFrameShifted = false
+        _latestFrameTilted = false
         liveMeters = ({})
         distanceCm = 0
+        cameraTiltDeg = null
         // Blocked time isn't credited to the first visible frame afterwards.
         _lastFrameMs = now
         _clockMs = now
@@ -997,12 +1018,29 @@ Item {
         syncSnapshot()
         return
       }
+      var tiltDeg = Number(msg.cameraTiltDeg)
+      cameraTiltDeg = msg.cameraTiltDeg !== undefined && isFinite(tiltDeg) ? tiltDeg : null
       var d = Number(msg.distanceCm)
       distanceCm = isFinite(d) && d > 0 && !msg.lookingAway ? d : 0
       liveStaleTimer.restart()
       framingOk = !!msg.framingOk
       _lastFrameLookingAway = msg.lookingAway === true
+      // Queued prompt reasons whose evidence went stale (e.g. across a suspend)
+      // expire before this frame can refresh their timestamps.
+      if (_shiftPromptPending && now - _lastShiftedFrameMs >= driftPromptExpiryMs) _shiftPromptPending = false
+      if (_tiltPromptPending && now - _lastTiltedFrameMs >= driftPromptExpiryMs) _tiltPromptPending = false
+      if (pendingDriftPrompt && !_shiftPromptPending && !_tiltPromptPending) pendingDriftPrompt = false
       _latestFrameShifted = msg.setupShifted === true
+      // A large lid tilt is tracked separately: a queued prompt is re-checked
+      // against the evidence that queued it.
+      _latestFrameTilted = msg.cameraTilted === true
+      if (_latestFrameTilted) _lastTiltedFrameMs = now
+      // A confirmed level lid (not just a missing measurement) drops a queued
+      // tilt prompt; a later tilt has to earn its own hold.
+      if (msg.cameraTilted === false && _tiltPromptPending) {
+        _tiltPromptPending = false
+        pendingDriftPrompt = _shiftPromptPending
+      }
       if (_latestFrameShifted) _lastShiftedFrameMs = now
       // No evaluation while facing elsewhere: don't keep showing old readings.
       if (_lastFrameLookingAway) liveMeters = ({})
@@ -1039,11 +1077,17 @@ Item {
             sendWorkerConfig()
           }
         }
+        if (Model.trackCameraTilt(_state, msg, now)) {
+          pendingDriftPrompt = true
+          _tiltPromptPending = true
+        }
         if (Model.trackSetupDrift(_state, msg, now)) {
           pendingDriftPrompt = true
-        } else if (pendingDriftPrompt && Model.setupBackInPlace(_state, now)) {
+          _shiftPromptPending = true
+        } else if (_shiftPromptPending && Model.setupBackInPlace(_state, now)) {
           // Moved back before the prompt could be shown: nothing to recalibrate.
-          pendingDriftPrompt = false
+          _shiftPromptPending = false
+          pendingDriftPrompt = _tiltPromptPending
         }
       }
       syncSnapshot()
@@ -1054,12 +1098,16 @@ Item {
   onBaselinesChanged: {
     Model.resetSetupDrift(_state)
     pendingDriftPrompt = false
+    _tiltPromptPending = false
+    _shiftPromptPending = false
   }
   // Drift evidence and a queued drift prompt belong to the active baseline;
   // any mode change (manual, automatic or after a capture) starts over.
   onPostureModeChanged: {
     Model.resetSetupDrift(_state)
     pendingDriftPrompt = false
+    _tiltPromptPending = false
+    _shiftPromptPending = false
   }
 
   onCaptureAllowedChanged: sendWorkerConfig()
@@ -1120,6 +1168,7 @@ Item {
     repeat: false
     onTriggered: {
       root.distanceCm = 0
+      root.cameraTiltDeg = null
       root.liveMeters = ({})
     }
   }
@@ -1443,6 +1492,7 @@ Item {
         workerDetail: workerDetail,
         cameraBlocked: cameraBlocked,
         distanceCm: distanceCm,
+        cameraTiltDeg: cameraTiltDeg,
         missingPackages: depsMissing ? missingPackages : [],
         lastCalibration: lastCalibration,
         device: activeDevice,

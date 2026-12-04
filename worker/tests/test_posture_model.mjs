@@ -441,4 +441,43 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(full.filter(e => e.type === "break_completed").length, 1);
 }
 
-console.log("PostureModel.js tests passed (15 suites)");
+// 16. A sustained lid tilt prompts after a few seconds, once per cooldown
+{
+  const tilted = { present: true, calibrated: true, cameraTilted: true };
+  const level = { present: true, calibrated: true, cameraTilted: false };
+  const s = Model.createState();
+  let fired = 0;
+  for (let t = 0; t <= 4; t++) fired += Model.trackCameraTilt(s, tilted, BASE_NOW + t * 1000) ? 1 : 0;
+  assert.equal(fired, 0, "a brief tilt isn't enough");
+  fired += Model.trackCameraTilt(s, tilted, BASE_NOW + 5000) ? 1 : 0;
+  assert.equal(fired, 1);
+  // A level frame restarts the hold.
+  const r = Model.createState();
+  for (let t = 0; t < 4; t++) Model.trackCameraTilt(r, tilted, BASE_NOW + t * 1000);
+  Model.trackCameraTilt(r, level, BASE_NOW + 4000);
+  let again = false;
+  for (let t = 5; t < 9; t++) again = Model.trackCameraTilt(r, tilted, BASE_NOW + t * 1000) || again;
+  assert.equal(again, false, "level frames restart the hold");
+  // A gap in frames (camera paused) restarts it too.
+  const g = Model.createState();
+  for (let t = 0; t < 4; t++) Model.trackCameraTilt(g, tilted, BASE_NOW + t * 1000);
+  assert.equal(Model.trackCameraTilt(g, tilted, BASE_NOW + 60000), false);
+  // The shared drift cooldown applies.
+  const c = Model.createState();
+  Model.markDriftPromptShown(c, BASE_NOW);
+  let cool = false;
+  for (let t = 0; t < 30; t++) cool = Model.trackCameraTilt(c, tilted, BASE_NOW + t * 1000) || cool;
+  assert.equal(cool, false, "no tilt prompt during the drift cooldown");
+  // A baseline or mode change restarts the hold (it belongs to the old baseline).
+  const m = Model.createState();
+  for (let t = 0; t < 4; t++) Model.trackCameraTilt(m, tilted, BASE_NOW + t * 1000);
+  Model.resetSetupDrift(m);
+  assert.equal(Model.trackCameraTilt(m, tilted, BASE_NOW + 5000), false);
+  // A shutter closure restarts it as well.
+  const b = Model.createState();
+  for (let t = 0; t < 4; t++) Model.trackCameraTilt(b, tilted, BASE_NOW + t * 1000);
+  Model.markCameraBlocked(b);
+  assert.equal(Model.trackCameraTilt(b, tilted, BASE_NOW + 5000), false, "the shutter breaks the hold");
+}
+
+console.log("PostureModel.js tests passed (16 suites)");

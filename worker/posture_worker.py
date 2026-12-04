@@ -25,10 +25,20 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+TILT_CHECK_MIN_DY = 0.015  # background shifts below this aren't cross-checked against the user
+
+
+def tilt_followed(user_dy: Optional[float], background_dy: float) -> bool:
+    """A lid tilt moves the user in the image as much as the background; a
+    camera that moved with the user (a desk raised) shifts only the background."""
+    if abs(background_dy) < TILT_CHECK_MIN_DY:
+        return True
+    return user_dy is not None and user_dy * background_dy > 0 and abs(user_dy) >= 0.5 * abs(background_dy)
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import camera
+import tilt
 import metrics
 
 DEFAULT_MODEL_PATH = os.path.normpath(
@@ -449,6 +459,15 @@ class PostureWorker:
         self.camera_fov_deg = metrics.DISTANCE["defaultHfovDeg"]
         self.last_pad_info: Optional[Any] = None
         self.dark_frames = 0
+        self.tilt = tilt.TiltTracker()
+        # Lid offset (tracker rows) at which each baseline of this session was
+        # captured; a baseline from before this session counts as offset 0.
+        self.baseline_tilt: Dict[str, float] = {}
+        # Warned captures awaiting keep/retake: (candidate baseline, its angle).
+        self.pending_tilt: Dict[str, Tuple[Dict[str, Any], float]] = {}
+        self.last_tilt_rows: Optional[float] = None
+        self.tilt_generation = 0
+        self.smoothed_ref: Optional[Dict[str, Any]] = None  # average in tilt-reference coordinates
         self.baselines: Dict[str, Dict[str, float]] = {}
 
         self.preview_enabled = False
@@ -459,6 +478,7 @@ class PostureWorker:
         # taken for a newer one.
         self.calibration_id: Optional[int] = None
         self.calibration_samples: List[Dict[str, Any]] = []
+        self.calibration_tilts: List[Tuple[int, Optional[float]]] = []
         self.calibration_deadline: float = 0.0
 
         self.smoothed: Optional[Dict[str, Any]] = None
@@ -526,6 +546,10 @@ class PostureWorker:
                 self.camera_device = new_dev
                 self._release_camera()
                 self.smoothed = None
+                self.smoothed_ref = None
+                self.tilt.reset()
+                self.baseline_tilt = {}
+                self.pending_tilt = {}
 
             if "sensitivity" in msg:
                 self.sensitivity = str(msg["sensitivity"])
@@ -533,6 +557,7 @@ class PostureWorker:
                 if msg["mode"] != self.mode:
                     self.mode = str(msg["mode"])
                     self.smoothed = None
+                    self.smoothed_ref = None
             if "autoStandDetect" in msg:
                 self.auto_stand_detect = bool(msg["autoStandDetect"])
             if "cameraFovDeg" in msg:
@@ -545,11 +570,21 @@ class PostureWorker:
             if "baselines" in msg and isinstance(msg["baselines"], dict):
                 # A damaged stored baseline would crash evaluation on every
                 # frame; such a mode is treated as uncalibrated instead.
-                self.baselines = {
+                new_bases = {
                     m: b
                     for m, b in msg["baselines"].items()
                     if m in ("seated", "standing") and metrics.valid_baseline(b)
                 }
+                for m in ("seated", "standing"):
+                    if new_bases.get(m) != self.baselines.get(m):
+                        # A reviewed capture that was kept takes its capture
+                        # angle; any other change has no known angle.
+                        cand = self.pending_tilt.pop(m, None)
+                        if cand is not None and cand[0] == new_bases.get(m):
+                            self.baseline_tilt[m] = cand[1]
+                        else:
+                            self.baseline_tilt.pop(m, None)
+                self.baselines = new_bases
             first_config = not self.configured
             self.configured = True
             if "captureAllowed" in msg:
@@ -598,6 +633,7 @@ class PostureWorker:
             if not self.preview_enabled:
                 self.calibrating_mode = None
                 self.calibration_samples = []
+                self.calibration_tilts = []
             return
 
         if cmd == "start_calibration":
@@ -630,6 +666,11 @@ class PostureWorker:
             self.calibrating_mode = target_mode
             self.calibration_id = capture_id
             self.calibration_samples = []
+            self.calibration_tilts = []
+            if not self.baseline_tilt and not self.pending_tilt:
+                # No stored angle depends on the old background reference
+                # (the laptop may be in another room now): start fresh.
+                self.tilt.reset()
             self.calibration_deadline = time.monotonic() + duration
             # Support headless quick-calibration (preview=False) as well as interactive preview
             if "preview" in msg:
@@ -644,6 +685,7 @@ class PostureWorker:
             self.calibrating_mode = None
             self.calibration_id = None
             self.calibration_samples = []
+            self.calibration_tilts = []
             self.fast_capture = False
             return
 
@@ -731,6 +773,13 @@ class PostureWorker:
         # too few -> calibration_failed (and the service may auto-retry).
         if feats and feats.get("framingOk") and remaining <= 2.2:
             self.calibration_samples.append(feats)
+            # The lid angle each accepted sample was taken at (with its
+            # reference generation, so angles from different references are
+            # never mixed).
+            # Only an angle confirmed on this very frame counts (a held estimate
+            # could predate a lid movement).
+            self.calibration_tilts.append(
+                (self.tilt.generation, self.tilt.raw_rows if self.tilt.matched_now else None))
 
     def _gate_lost(self) -> None:
         """Permission ended mid-iteration (lease expiry, lock, suspend).
@@ -748,6 +797,7 @@ class PostureWorker:
         self.calibrating_mode = None
         self.calibration_id = None
         self.calibration_samples = []
+        self.calibration_tilts = []
         self.fast_capture = False
         if mode:
             emit({"type": "calibration_failed", "mode": mode, "captureId": capture_id, "reason": reason})
@@ -829,9 +879,11 @@ class PostureWorker:
         target_mode = self.calibrating_mode or "seated"
         capture_id = self.calibration_id
         baseline = metrics.build_baseline(self.calibration_samples)
+        sample_tilts = list(self.calibration_tilts)
         self.calibrating_mode = None
         self.calibration_id = None
         self.calibration_samples = []
+        self.calibration_tilts = []
         self.fast_capture = False
 
         if not baseline:
@@ -851,11 +903,36 @@ class PostureWorker:
         )
         if dist is not None:
             baseline["distanceCm"] = dist
-        warnings = metrics.assess_baseline(baseline, self.baselines.get(target_mode))
+        # Remember the lid angle this capture was taken at; it applies once the
+        # baseline is accepted (now, or after the service's keep/retake review).
+        capture_tilt = tilt.capture_offset(sample_tilts, self.tilt.generation)  # None: unknown
+        # Compare with the previous baseline at the same lid angle: a tilt in
+        # between isn't "head lower than before". (The stored baseline stays raw.)
+        previous = self.baselines.get(target_mode)
+        if previous and capture_tilt is not None and target_mode in self.baseline_tilt:
+            dy = tilt.rows_to_norm_dy(capture_tilt - self.baseline_tilt[target_mode], self.last_pad_info)
+            try:
+                user_dy = float(baseline["shoulderMidY"]) - float(previous["shoulderMidY"])
+            except (KeyError, TypeError, ValueError):
+                user_dy = None
+            # Only a shift the user followed is a lid tilt (see the live check).
+            if dy is not None and tilt_followed(user_dy, dy):
+                previous = metrics.untilt_features(previous, -dy)
+        warnings = metrics.assess_baseline(baseline, previous)
         if not warnings:
+            if capture_tilt is not None:
+                self.baseline_tilt[target_mode] = capture_tilt
+            else:
+                self.baseline_tilt.pop(target_mode, None)
+            self.pending_tilt.pop(target_mode, None)
             self.baselines[target_mode] = baseline
             self.mode = target_mode
             self.smoothed = None
+            self.smoothed_ref = None
+        elif capture_tilt is not None:
+            self.pending_tilt[target_mode] = (baseline, capture_tilt)
+        else:
+            self.pending_tilt.pop(target_mode, None)
         # A warned baseline stays inactive here: the service reviews it
         # (keep/retake) and, if kept, sends it back via configure.
         emit({"type": "calibration_saved", "mode": target_mode, "captureId": capture_id, "baseline": baseline,
@@ -959,6 +1036,7 @@ class PostureWorker:
             if self.dark_frames:
                 frame = None
                 self.smoothed = None
+                self.smoothed_ref = None
                 self._check_calibration_deadline("Camera shutter is closed — calibration aborted")
                 # Same gate as any other observation: the check above may have
                 # spanned a lease expiry, lock or suspend.
@@ -989,6 +1067,49 @@ class PostureWorker:
                 continue
 
             self.last_pad_info = pad_info
+            # Camera pitch (laptop lid) change since the reference, from the
+            # background around the user.
+            # Background matching only runs while something can use it: a
+            # calibration in progress, or a baseline with a known lid angle.
+            # (A warned capture awaiting review keeps its angle until Keep or
+            # a new reference; matching only runs while the review is open.)
+            if self.calibrating_mode or self.baseline_tilt or (self.pending_tilt and self.preview_enabled):
+                tilt_rows = self.tilt.update(
+                    frame, tilt.person_x_range(kps, pad_info),
+                    # Monitoring keeps the calibrated reference through any
+                    # mismatch (offset unknown meanwhile); only a calibration
+                    # may take a new one.
+                    rekey_after=tilt.REKEY_CALIBRATING if self.calibrating_mode else None)
+            else:
+                self.tilt.skip()
+                tilt_rows = None
+            # The background search takes time too: re-check the gate before
+            # this frame is collected, committed or published.
+            if not self.capture_permitted():
+                self._gate_lost()
+                continue
+            if self.tilt.generation != self.tilt_generation:
+                # A new reference: angles measured against the old one no
+                # longer apply. A baseline's angle is only known when it was
+                # captured against the current reference (stored baselines
+                # from an earlier session get none until recalibrated, which
+                # the boot/wake prompt offers).
+                self.tilt_generation = self.tilt.generation
+                self.baseline_tilt = {}
+                self.pending_tilt = {}
+                self.smoothed_ref = None  # its coordinates belonged to the old reference
+            self.last_tilt_rows = tilt_rows
+
+            def tilt_since(mode: str) -> Optional[float]:
+                """Lid change since that mode's baseline, in tracker rows;
+                None when the baseline's angle isn't known in this reference."""
+                if tilt_rows is None or mode not in self.baseline_tilt:
+                    return None
+                return tilt_rows - self.baseline_tilt[mode]
+
+            active_rows = tilt_since(self.mode)
+            tilt_deg = (tilt.rows_to_degrees(active_rows, pad_info, self.camera_fov_deg)
+                        if active_rows is not None else None)
             feats = metrics.extract_features(kps)
             framing_ok = bool(feats and feats.get("framingOk"))
             # At the desk but facing another screen: no posture verdict, and
@@ -1027,18 +1148,105 @@ class PostureWorker:
                 }
                 if remaining <= 0.0:
                     self._finish_calibration()
+                    # Tilt above was measured against the previous baseline.
+                    tilt_deg = None
                     # Capture is over; don't let this frame re-mark it as running.
                     payload.pop("calibrating", None)
 
+            # The tilt is only published for a frame whose own pose check ran
+            # and agreed (the user followed the background shift).
+            tilt_consistent = True
+            tilt_verified = False
             if looking_away:
                 # Don't blend a turned-head view into the smoothed posture.
                 self.smoothed = None
+                self.smoothed_ref = None
                 payload["lookingAway"] = True
                 payload["calibrated"] = self.mode in self.baselines
             elif feats:
+                # Raw average: used as-is for a baseline whose lid angle isn't
+                # known (and for distance).
                 self.smoothed = metrics.smooth_features(feats, self.smoothed, alpha=0.28)
+                # A second average in the tilt tracker's reference frame: each
+                # observation is corrected by its own frame's confirmed lid
+                # offset (or one from the last few seconds) first, so after a
+                # lid move no old-angle positions are blended in. Without a
+                # recent confirmed offset it restarts.
+                frame_rows = self.tilt.frame_offset()
+                frame_dy = tilt.rows_to_norm_dy(frame_rows, pad_info) if frame_rows is not None else None
+                if frame_dy is None:
+                    self.smoothed_ref = None
+                else:
+                    self.smoothed_ref = metrics.smooth_features(
+                        metrics.untilt_features(feats, frame_dy), self.smoothed_ref, alpha=0.28)
+                # Compare with each baseline in its own capture coordinates.
+                level_by_mode = {}
+                in_ref_modes = set()
+                for m in ("seated", "standing"):
+                    back = (tilt.rows_to_norm_dy(self.baseline_tilt[m], pad_info)
+                            if m in self.baseline_tilt and self.smoothed_ref is not None else None)
+                    level_by_mode[m] = (metrics.untilt_features(self.smoothed_ref, -back)
+                                        if back is not None else self.smoothed)
+                    if back is not None:
+                        in_ref_modes.add(m)
+                # A lid tilt moves the user in the image as much as the
+                # background. If the background moved but the user didn't
+                # follow (e.g. a desk raised with the laptop on it: the camera
+                # translated, nearer things shift less), the shift isn't a lid
+                # tilt: don't correct with it or report it.
+                # Sit/stand selection keeps the common reference (when both
+                # capture angles are known); this check only decides the
+                # posture verdict and the reported tilt for the active mode.
+                mode_features = dict(level_by_mode)
+                mode_ref_modes = set(in_ref_modes)
+                # Checked per baseline: standing up while tilting the lid can
+                # cancel out against one baseline but not the other. Same-frame
+                # signals: the current shoulders against this frame's shift.
+                for m in list(in_ref_modes):
+                    base_m = self.baselines.get(m)
+                    since_dy = frame_dy - (tilt.rows_to_norm_dy(self.baseline_tilt[m], pad_info) or 0.0)
+                    try:
+                        user_dy = float(feats["shoulderMidY"]) - float(base_m["shoulderMidY"])
+                    except (KeyError, TypeError, ValueError):
+                        user_dy = None
+                    if not tilt_followed(user_dy, since_dy):
+                        level_by_mode[m] = self.smoothed
+                        in_ref_modes.discard(m)
+                        if m == self.mode:
+                            tilt_consistent = False
+                tilt_verified = self.mode in in_ref_modes
+                if not tilt_consistent:
+                    # The corrected average now holds a rejected shift: restart
+                    # it so it can't bias a later verified frame.
+                    self.smoothed_ref = None
+                active_base = self.baselines.get(self.mode)
+                level = level_by_mode.get(self.mode, self.smoothed)
                 if self.auto_stand_detect and not self.calibrating_mode:
-                    suggested = metrics.suggest_posture_mode(self.smoothed, self.baselines, self.mode)
+                    # The corrected separation guard only applies when both modes
+                    # were compared in corrected coordinates; otherwise raw.
+                    base_shift = {}
+                    for m, rows in (self.baseline_tilt.items() if len(mode_ref_modes) == 2 else ()):
+                        dy = tilt.rows_to_norm_dy(rows, pad_info)
+                        if dy is not None:
+                            base_shift[m] = dy
+                    suggested = metrics.suggest_posture_mode(level, self.baselines, self.mode,
+                                                             features_by_mode=mode_features,
+                                                             baseline_shift_by_mode=base_shift)
+                    if not tilt_consistent:
+                        # Background moved but the user didn't follow: lid tilt
+                        # and camera translation (or standing up while tilting)
+                        # can't be told apart here. Compare raw, as without tilt
+                        # tracking, rather than switch on an ambiguous correction.
+                        # The baselines' own capture angles are still known, so
+                        # their separation guard stays in the common reference.
+                        known = {}
+                        if "seated" in self.baseline_tilt and "standing" in self.baseline_tilt:
+                            for m, rows in self.baseline_tilt.items():
+                                dy = tilt.rows_to_norm_dy(rows, pad_info)
+                                if dy is not None:
+                                    known[m] = dy
+                        suggested = metrics.suggest_posture_mode(self.smoothed, self.baselines, self.mode,
+                                                                 baseline_shift_by_mode=known)
                     payload["suggestedMode"] = suggested
                 dist = (
                     metrics.estimate_distance_cm(self.smoothed.get("eyeWidth"), pad_info, self.camera_fov_deg)
@@ -1046,18 +1254,31 @@ class PostureWorker:
                 )
                 if dist is not None:
                     payload["distanceCm"] = dist
-                active_base = self.baselines.get(self.mode)
                 if active_base:
                     payload["calibrated"] = True
                     payload["eval"] = metrics.evaluate_posture(
-                        self.smoothed, active_base, sensitivity=self.sensitivity, distance_cm=dist
+                        level, active_base, sensitivity=self.sensitivity, distance_cm=dist
                     )
-                    payload["setupShifted"] = metrics.setup_shifted(self.smoothed, active_base)
+                    payload["setupShifted"] = metrics.setup_shifted(level, active_base)
                 else:
                     payload["calibrated"] = False
             else:
                 self.smoothed = None
+                self.smoothed_ref = None
                 payload["calibrated"] = self.mode in self.baselines
+
+            if tilt_deg is not None and tilt_verified:
+                payload["cameraTiltDeg"] = round(float(tilt_deg), 1)
+                # Only this frame's own confirmed match counts toward the prompt
+                # (the smoothed estimate lags a lid moved back).
+                raw_since = (self.tilt.raw_rows - self.baseline_tilt[self.mode]
+                             if self.tilt.matched_now and self.tilt.raw_rows is not None
+                             and self.mode in self.baseline_tilt else None)
+                raw_deg = (tilt.rows_to_degrees(raw_since, pad_info, self.camera_fov_deg)
+                           if raw_since is not None else None)
+                # true/false only for a confirmed measurement; absent = unknown.
+                if raw_deg is not None:
+                    payload["cameraTilted"] = bool(abs(raw_deg) >= metrics.TILT_PROMPT_DEG)
 
             if self.preview_enabled:
                 payload["preview"] = render_calibration_preview(frame, kps, pad_info, framing_ok)
