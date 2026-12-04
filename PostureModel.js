@@ -13,6 +13,7 @@ function defaultSettings() {
     edgeOpacity: 0.52,
     edgeThickness: 56,
     distanceUnit: "m",
+    cameraFovDeg: 70,
     soundCues: true,
     recalibrateOnWake: true,
     showBarTimer: true,
@@ -44,6 +45,7 @@ function mergeSettings(raw) {
   base.edgeOpacity = Math.max(0.10, Math.min(0.85, Number(base.edgeOpacity) || 0.52))
   base.edgeThickness = Math.max(20, Math.min(120, Math.round(Number(base.edgeThickness) || 56)))
   base.distanceUnit = String(base.distanceUnit) === "ft" ? "ft" : "m"
+  base.cameraFovDeg = Math.max(40, Math.min(120, Math.round(Number(base.cameraFovDeg) || 70)))
   base.soundCues = base.soundCues !== false
   base.recalibrateOnWake = base.recalibrateOnWake !== false
   base.sittingLimitMinutes = Math.max(15, Math.min(120, Math.round(Number(base.sittingLimitMinutes) || 45)))
@@ -620,6 +622,37 @@ var BASELINE_OPTIONAL_KEYS = ["eyeRollDeg", "shoulderTiltDeg"]
 
 // Only the posture modes whose stored baseline is usable. The worker drops
 // the others, so the host must not report them as calibrated either.
+// A closed privacy shutter: the camera runs but sees nothing, so presence is
+// unknown. Neither sitting nor away time is credited (the ergonomics tick is
+// held while blocked), and away time measured before the shutter closed
+// doesn't carry over into a break afterwards.
+function markCameraBlocked(state) {
+  // Presence is unknown, not observed: status consumers read cameraBlocked.
+  state.present = false
+  // No observation: an earlier alert must not resume when it reopens.
+  state.postureStage = "good"
+  state.primaryIssue = "none"
+  state.issues = []
+  state.severity = 0
+  state.countedRedThisEpisode = false
+  // Covered time is unobserved for setup drift too (neither shifted nor
+  // back in place).
+  state.driftPrevShifted = false
+  state.driftInPlaceSinceMs = 0
+  state.absentSinceMs = 0
+  state.awayDurationSec = 0
+  state.badDurationSec = 0
+  state.goodRecoverySec = 0
+  state.elsewhereSec = 0
+  state.modeSwitchCandidate = ""
+  state.modeSwitchHoldSec = 0
+  state.prevMeterTilt = null
+  state.prevMeterTurtle = null
+  state.prevMeterSlouch = null
+  state.stretchMotionFrames = 0
+  state.motionEnergy = 0
+}
+
 function validBaselines(raw) {
   var out = {}
   if (!raw || typeof raw !== "object") return out
@@ -669,6 +702,7 @@ if (typeof module !== "undefined" && module.exports) {
     trackSetupDrift: trackSetupDrift,
     setupBackInPlace: setupBackInPlace,
     markDriftPromptShown: markDriftPromptShown,
-    resetSetupDrift: resetSetupDrift
+    resetSetupDrift: resetSetupDrift,
+    markCameraBlocked: markCameraBlocked
   }
 }

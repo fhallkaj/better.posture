@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import queue
 import sys
@@ -445,6 +446,9 @@ class PostureWorker:
         self.sensitivity = "balanced"
         self.mode = "seated"
         self.auto_stand_detect = True
+        self.camera_fov_deg = metrics.DISTANCE["defaultHfovDeg"]
+        self.last_pad_info: Optional[Any] = None
+        self.dark_frames = 0
         self.baselines: Dict[str, Dict[str, float]] = {}
 
         self.preview_enabled = False
@@ -497,6 +501,7 @@ class PostureWorker:
                 pass
             self.cap = None
         self.consecutive_read_failures = 0
+        self.dark_frames = 0
 
     def _emit_status(self, status: str, detail: str = "") -> None:
         key = f"{status}:{detail}"
@@ -530,6 +535,13 @@ class PostureWorker:
                     self.smoothed = None
             if "autoStandDetect" in msg:
                 self.auto_stand_detect = bool(msg["autoStandDetect"])
+            if "cameraFovDeg" in msg:
+                try:
+                    fov = float(msg["cameraFovDeg"])
+                except (TypeError, ValueError):
+                    fov = float("nan")
+                if math.isfinite(fov):
+                    self.camera_fov_deg = min(metrics.DISTANCE["maxHfovDeg"], max(metrics.DISTANCE["minHfovDeg"], fov))
             if "baselines" in msg and isinstance(msg["baselines"], dict):
                 # A damaged stored baseline would crash evaluation on every
                 # frame; such a mode is treated as uncalibrated instead.
@@ -833,6 +845,12 @@ class PostureWorker:
             )
             return
 
+        dist = (
+            metrics.estimate_distance_cm(baseline.get("eyeWidth"), self.last_pad_info, self.camera_fov_deg)
+            if metrics.frontal_for_distance(baseline) else None
+        )
+        if dist is not None:
+            baseline["distanceCm"] = dist
         warnings = metrics.assess_baseline(baseline, self.baselines.get(target_mode))
         if not warnings:
             self.baselines[target_mode] = baseline
@@ -920,6 +938,7 @@ class PostureWorker:
                 self._gate_lost()
                 continue
             if not ok_read or frame is None:
+                self.dark_frames = 0  # shutter confirmation needs one uninterrupted stream
                 self.consecutive_read_failures += 1
                 self._check_calibration_deadline()
                 if self.consecutive_read_failures >= 3:
@@ -931,6 +950,28 @@ class PostureWorker:
                 continue
 
             self.consecutive_read_failures = 0
+
+            # A closed privacy shutter delivers black frames: report it instead
+            # of running inference and calling the user "away".
+            # The first dark frame is only unobserved (no frame is published, so
+            # it can't count as absence); a second in a row confirms the shutter.
+            self.dark_frames = self.dark_frames + 1 if metrics.frame_is_dark(frame) else 0
+            if self.dark_frames:
+                frame = None
+                self.smoothed = None
+                self._check_calibration_deadline("Camera shutter is closed — calibration aborted")
+                # Same gate as any other observation: the check above may have
+                # spanned a lease expiry, lock or suspend.
+                if not self.capture_permitted():
+                    self._gate_lost()
+                    continue
+                if self.dark_frames >= 2 and self.calibrating_mode:
+                    self._abort_calibration("Camera shutter is closed — open it and try again")
+                if self.dark_frames >= 2:
+                    emit({"type": "frame", "ts": captured_at, "present": False, "cameraBlocked": True,
+                          "framingOk": False, "mode": self.mode, "sentAt": time.time()})
+                time.sleep(0.90)
+                continue
 
             try:
                 kps, pad_info = self.engine.infer(frame)
@@ -947,6 +988,7 @@ class PostureWorker:
                 self._gate_lost()
                 continue
 
+            self.last_pad_info = pad_info
             feats = metrics.extract_features(kps)
             framing_ok = bool(feats and feats.get("framingOk"))
             # At the desk but facing another screen: no posture verdict, and
@@ -998,11 +1040,17 @@ class PostureWorker:
                 if self.auto_stand_detect and not self.calibrating_mode:
                     suggested = metrics.suggest_posture_mode(self.smoothed, self.baselines, self.mode)
                     payload["suggestedMode"] = suggested
+                dist = (
+                    metrics.estimate_distance_cm(self.smoothed.get("eyeWidth"), pad_info, self.camera_fov_deg)
+                    if metrics.frontal_for_distance(self.smoothed) else None
+                )
+                if dist is not None:
+                    payload["distanceCm"] = dist
                 active_base = self.baselines.get(self.mode)
                 if active_base:
                     payload["calibrated"] = True
                     payload["eval"] = metrics.evaluate_posture(
-                        self.smoothed, active_base, sensitivity=self.sensitivity
+                        self.smoothed, active_base, sensitivity=self.sensitivity, distance_cm=dist
                     )
                     payload["setupShifted"] = metrics.setup_shifted(self.smoothed, active_base)
                 else:

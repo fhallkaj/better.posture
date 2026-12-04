@@ -264,6 +264,10 @@ def assess_baseline(
         warnings.append({"code": "headLow", "value": round(neck, 2)})
     if sh_w is not None and sh_w > q["max_shoulder_width"]:
         warnings.append({"code": "tooClose", "value": round(sh_w * 100)})
+    else:
+        dist = f(baseline, "distanceCm")
+        if dist is not None and 0 < dist < DISTANCE["baselineWarnCm"]:
+            warnings.append({"code": "tooCloseCm", "value": round(dist)})
     return warnings
 
 
@@ -323,10 +327,76 @@ def valid_baseline(baseline: Any) -> bool:
     return True
 
 
+# Absolute screen distance from one webcam. Adult interpupillary distance is
+# about 63 mm (SD ~4 mm), and MoveNet's eye points sit close to the pupils
+# when facing the camera, so the eye span in pixels plus the camera's
+# horizontal field of view gives the distance. The FOV isn't reported by
+# webcams; a wrong guess scales every reading by the same factor (roughly
+# +/-15-20% across typical laptop cameras), which is why it is a setting.
+DISTANCE = {
+    "ipdMm": 63.0,
+    "defaultHfovDeg": 70.0,
+    "minHfovDeg": 40.0,
+    "maxHfovDeg": 120.0,
+    "recommendedMinCm": 50.0,   # about an arm's length
+    "recommendedMaxCm": 75.0,
+    "tooCloseSpanCm": 10.0,     # proximity score reaches 1.0 at 40 cm
+    "baselineWarnCm": 45.0,     # a baseline captured closer than this is flagged
+    # The eye span assumes a frontal view; turning the head (or a camera off
+    # to the side) shortens it and would read as farther away.
+    "maxNoseOffset": 0.20,      # eye widths, along the eye line
+}
+
+
+def frontal_for_distance(features: Optional[Dict[str, Any]]) -> bool:
+    """True when the face is square-on enough for the eye-span estimate."""
+    if not features:
+        return False
+    off = _nose_offset_along_eyes(features)
+    return off is not None and abs(off) <= DISTANCE["maxNoseOffset"]
+
+
+def estimate_distance_cm(
+    eye_width: Any, pad_info: Optional[Sequence[int]], hfov_deg: Any = DISTANCE["defaultHfovDeg"]
+) -> Optional[float]:
+    """Eye-to-camera distance in cm, or None when it can't be estimated.
+
+    eye_width is in the square padded keypoint space (1.0 = the longer image
+    side); pad_info is (pad_top, pad_left, height, width) of the real image.
+    """
+    try:
+        _pad_top, _pad_left, h, w = (int(v) for v in pad_info)  # type: ignore[union-attr]
+        ew = float(eye_width)
+        fov = float(hfov_deg)
+    except (TypeError, ValueError):
+        return None
+    side = float(max(h, w))
+    if side <= 0 or w <= 0 or not math.isfinite(ew) or ew <= 0 or not math.isfinite(fov):
+        return None
+    fov = min(DISTANCE["maxHfovDeg"], max(DISTANCE["minHfovDeg"], fov))
+    focal_px = (w / 2.0) / math.tan(math.radians(fov) / 2.0)
+    cm = focal_px * DISTANCE["ipdMm"] / (ew * side) / 10.0
+    return round(cm, 1) if 10.0 <= cm <= 400.0 else None
+
+
+def frame_is_dark(frame: Any) -> bool:
+    """True for an (almost) all-black image: a closed privacy shutter or a
+    camera kill switch. A few hot pixels are tolerated; a dim room still has
+    a real share of brighter pixels."""
+    try:
+        sample = frame[::4, ::4]  # every 16th pixel is plenty for this
+        if float(sample.mean()) >= 2.0:
+            return False
+        return float((sample > 32).mean()) < 0.002
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return False
+
+
 def evaluate_posture(
     features: Dict[str, Any],
     baseline: Dict[str, float],
     sensitivity: str = "balanced",
+    distance_cm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Compare smoothed live features against the active calibrated baseline."""
     cfg = SENSITIVITY_THRESHOLDS.get(sensitivity, SENSITIVITY_THRESHOLDS["balanced"])
@@ -369,6 +439,11 @@ def evaluate_posture(
     # 4. Screen proximity (whole upper body leaning too close to screen)
     proximity_growth = (float(features["shoulderWidth"]) / base_sh_w) - 1.0
     proximity_score = max(0.0, proximity_growth) / cfg["proximity_growth"]
+    # ...or simply closer than the recommended minimum, even when the
+    # baseline itself was captured too close.
+    if distance_cm is not None and math.isfinite(distance_cm) and distance_cm > 0:
+        close_score = max(0.0, DISTANCE["recommendedMinCm"] - distance_cm) / DISTANCE["tooCloseSpanCm"]
+        proximity_score = max(proximity_score, close_score)
 
     scores = {
         "turtleNeck": turtle_score,
@@ -412,6 +487,7 @@ def evaluate_posture(
                 "score": round(min(2.0, proximity_score), 3),
                 "value": round(proximity_pct, 1),
                 "unit": "%",
+                **({"cm": round(distance_cm)} if distance_cm is not None and math.isfinite(distance_cm) else {}),
             },
         },
     }

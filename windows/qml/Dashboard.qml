@@ -114,6 +114,17 @@ Window {
   }
 
   function statusLabel(code) { return strings.t("state." + code) }
+
+  // Recommended eye-to-screen range (about an arm's length).
+  readonly property string distanceRangeText: svc && svc.settings.distanceUnit === "ft"
+    ? strings.t("stats.inchesRange").arg(strings.formatNumber(20)).arg(strings.formatNumber(30))
+    : strings.t("stats.cmRange").arg(strings.formatNumber(50)).arg(strings.formatNumber(75))
+
+  function formatDistance(cm) {
+    if (svc && svc.settings.distanceUnit === "ft")
+      return strings.t("stats.inches").arg(strings.formatNumber(Math.round(cm / 2.54)))
+    return strings.t("stats.cm").arg(strings.formatNumber(Math.round(cm)))
+  }
   function issueLabel(code) { return strings.t("issue." + (code || "none")) }
 
   function formatMinutesCompact(mins) {
@@ -342,7 +353,8 @@ Window {
                   mode: win.postureMode
                   hunched: win.effectiveStatus === "grace" || win.effectiveStatus === "amber" || win.effectiveStatus === "red"
                   paused: win.effectiveStatus === "paused" || win.effectiveStatus === "snoozed"
-                    || win.effectiveStatus === "cameraBusy" || win.effectiveStatus === "contextUnknown"
+                    || win.effectiveStatus === "cameraBusy" || win.effectiveStatus === "cameraBlocked"
+                    || win.effectiveStatus === "contextUnknown"
                 }
 
                 Column {
@@ -559,7 +571,7 @@ Window {
                   { key: "turtleNeck", label: strings.t("meter.turtleNeck") },
                   { key: "slouch", label: strings.t("meter.slouch") },
                   { key: "tilt", label: strings.t("meter.tilt") },
-                  { key: "proximity", label: strings.t("meter.proximity") }
+                  { key: "proximity", label: strings.t("meter.proximityAim").arg(win.distanceRangeText) }
                 ]
 
                 delegate: Column {
@@ -586,7 +598,11 @@ Window {
                     }
 
                     Shared.PlainText {
-                      text: !available ? "\u2014" : m.unit === "deg"
+                      // The distance is measured even before calibration; the
+                      // bar stays tied to the baseline-relative score.
+                      readonly property real cm: modelData.key === "proximity" && win.svc
+                        ? Number(win.svc.distanceCm) || 0 : 0
+                      text: cm > 0 ? win.formatDistance(cm) : !available ? "\u2014" : m.unit === "deg"
                         ? strings.t("stats.degrees").arg(strings.formatNumber(m.value, 1))
                         : strings.t("stats.percent").arg(strings.formatNumber(m.value, 0))
                       color: score >= 0.95 ? barColor : win.dim
@@ -811,6 +827,43 @@ Window {
                   }
                   var cur = win.svc.settings.cameraDevice || "auto"
                   win.svc.updateSetting("cameraDevice", list[(list.indexOf(cur) + 1) % list.length])
+                }
+              }
+
+              // Webcam field of view: scales the screen-distance estimate.
+              RowLayout {
+                width: parent.width
+                spacing: 4
+
+                Shared.PlainText {
+                  text: strings.t("settings.cameraFov")
+                  color: win.dim
+                  font.family: Theme.fontFamily
+                  font.pixelSize: Theme.fontBodySmall
+                  Layout.fillWidth: true
+                }
+
+                Btn {
+                  objectName: "fovDown"
+                  height: 22
+                  fontSize: Theme.fontCaption
+                  text: "\u2212"
+                  onClicked: if (win.svc) win.svc.updateSetting("cameraFovDeg", Math.max(40, win.svc.settings.cameraFovDeg - 5))
+                }
+
+                Shared.PlainText {
+                  text: strings.t("stats.degrees").arg(strings.formatNumber(win.svc ? win.svc.settings.cameraFovDeg : 70))
+                  color: win.foreground
+                  font.family: Theme.fontFamily
+                  font.pixelSize: Theme.fontBodySmall
+                }
+
+                Btn {
+                  objectName: "fovUp"
+                  height: 22
+                  fontSize: Theme.fontCaption
+                  text: "+"
+                  onClicked: if (win.svc) win.svc.updateSetting("cameraFovDeg", Math.min(120, win.svc.settings.cameraFovDeg + 5))
                 }
               }
 

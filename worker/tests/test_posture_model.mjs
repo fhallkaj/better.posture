@@ -397,4 +397,48 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(Model.trackSetupDrift(h, f(true), BASE_NOW + 82000), true, "time before the glance is kept");
 }
 
-console.log("PostureModel.js tests passed (14 suites)");
+// 15. A closed shutter credits neither away time nor sitting
+{
+  const cfg = Model.defaultSettings();
+  assert.equal(cfg.cameraFovDeg, 70);
+  assert.equal(Model.mergeSettings({ cameraFovDeg: 500 }).cameraFovDeg, 120);
+  assert.equal(Model.mergeSettings({ cameraFovDeg: "x" }).cameraFovDeg, 70);
+  const good = { present: true, calibrated: true, eval: { isBad: false, issues: [], severity: 0 } };
+  const s = Model.createState();
+  // 10 min seated...
+  for (let t = 0; t < 600; t++) {
+    Model.applyFrame(s, good, cfg, 1.0, BASE_NOW + t * 1000);
+    Model.tickErgonomics(s, cfg, true, BASE_NOW + t * 1000, false);
+  }
+  const streak = s.sittingStreakSec;
+  assert.ok(streak >= 590);
+  // ...then absent for 4 min, then the shutter closes for 10 min.
+  for (let t = 600; t < 840; t++) {
+    Model.applyFrame(s, { present: false }, cfg, 1.0, BASE_NOW + t * 1000);
+    Model.tickErgonomics(s, cfg, true, BASE_NOW + t * 1000, false);
+  }
+  s.postureStage = "red";
+  s.countedRedThisEpisode = true;
+  Model.markCameraBlocked(s);
+  let ev = [];
+  for (let t = 840; t < 1440; t++) ev = ev.concat(Model.tickErgonomics(s, cfg, false, BASE_NOW + t * 1000, false));
+  assert.equal(ev.filter(e => e.type === "break_completed").length, 0);
+  assert.equal(s.sittingStreakSec, streak, "the sitting streak is held, not reset");
+  assert.equal(s.awayDurationSec, 0, "away time doesn't carry across a closed shutter");
+  assert.equal(s.postureStage, "good", "an earlier alert doesn't resume");
+  assert.equal(s.countedRedThisEpisode, false);
+  // Shutter opens, still absent: only a full fresh absence completes the break.
+  let early = [], full = [];
+  for (let t = 1441; t < 1441 + 290; t++) {
+    Model.applyFrame(s, { present: false }, cfg, 1.0, BASE_NOW + t * 1000);
+    early = early.concat(Model.tickErgonomics(s, cfg, true, BASE_NOW + t * 1000, false));
+  }
+  assert.equal(early.filter(e => e.type === "break_completed").length, 0, "pre-shutter absence isn't counted");
+  for (let t = 1731; t < 1760; t++) {
+    Model.applyFrame(s, { present: false }, cfg, 1.0, BASE_NOW + t * 1000);
+    full = full.concat(Model.tickErgonomics(s, cfg, true, BASE_NOW + t * 1000, false));
+  }
+  assert.equal(full.filter(e => e.type === "break_completed").length, 1);
+}
+
+console.log("PostureModel.js tests passed (15 suites)");

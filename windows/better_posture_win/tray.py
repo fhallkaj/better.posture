@@ -21,7 +21,7 @@ STATUS_COLORS = {
 }
 MUTED = "#9CA3AF"
 PROBLEM = "#6B7280"
-PROBLEM_STATES = {"missingDeps", "workerStopped", "error", "cameraBusy", "contextUnknown"}
+PROBLEM_STATES = {"missingDeps", "workerStopped", "error", "cameraBusy", "cameraBlocked", "contextUnknown"}
 
 
 def status_color(status: str) -> str:

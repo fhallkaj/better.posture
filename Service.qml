@@ -45,6 +45,9 @@ Item {
   property bool depsMissing: false
   property var missingPackages: []
   property string workerStatus: "starting"   // starting | running | paused | camera_busy | error
+  // The worker reports black frames (closed privacy shutter / kill switch).
+  property bool cameraBlocked: false
+  property real distanceCm: 0                 // live eye-to-camera estimate, 0 = unknown
   property string workerDetail: ""
   property string activeDevice: ""
   property var availableCameras: []
@@ -184,6 +187,7 @@ Item {
   readonly property bool overlaySuppressed: shouldPauseCamera
     || workerStatus === "camera_busy"
     || workerStatus === "error"
+    || cameraBlocked
     || calibrationOpen
     || (settings.suppressFullscreen && isFullscreen)
     || (settings.suppressRecording && isRecording)
@@ -199,6 +203,7 @@ Item {
     if (!contextHealthy) return "contextUnknown"
     if (workerStatus === "camera_busy") return "cameraBusy"
     if (workerStatus === "error") return "error"
+    if (cameraBlocked) return "cameraBlocked"
     if (!hasActiveBaseline) return "uncalibrated"
     return postureStage
   }
@@ -417,6 +422,11 @@ Item {
   function baselineWarningText(w) {
     var code = String(w && w.code || "")
     var v = Number(w && w.value)
+    // Distances follow the chosen unit, like the live screen-distance meter.
+    if (code === "tooCloseCm" && settings.distanceUnit === "ft") {
+      code = "tooCloseIn"
+      v = Math.round(v / 2.54)
+    }
     var key = "baseline.warn." + code
     var txt = strings.t(key)
     if (txt === key || txt === "") return ""
@@ -605,6 +615,8 @@ Item {
     workerReady = false
     framingOk = false
     workerStableTimer.stop()
+    cameraBlocked = false
+    distanceCm = 0
     // Any in-flight capture died with the worker (crash or requested restart).
     _calibrationRequested = false
     if (calibrationRunning) {
@@ -812,6 +824,7 @@ Item {
     sendWorkerCommand({
       cmd: "configure",
       cameraDevice: settings.cameraDevice,
+      cameraFovDeg: settings.cameraFovDeg,
       sensitivity: settings.sensitivity,
       mode: _state.mode,
       autoStandDetect: settings.autoStandDetect,
@@ -859,7 +872,13 @@ Item {
 
     if (type === "status") {
       workerStatus = String(msg.status || "running")
-      if (workerStatus !== "running") framingOk = false
+      cameraBlocked = false
+      if (workerStatus !== "running") {
+        // No frames will replace the last readings: don't show them as live.
+        framingOk = false
+        distanceCm = 0
+        liveMeters = ({})
+      }
       workerDetail = Model.sanitizeText(msg.detail || "", 120)
       if (workerStatus === "error" && workerDetail !== "") _workerLastError = workerDetail
       else if (workerStatus === "running") _workerLastError = ""
@@ -925,6 +944,28 @@ Item {
         return
       }
       _workerLastError = ""          // a good frame means any earlier error recovered
+      var wasBlocked = cameraBlocked
+      cameraBlocked = msg.cameraBlocked === true
+      if (cameraBlocked) {
+        // Nothing to evaluate: no posture, presence, drift or meters.
+        framingOk = false
+        previewFrameUrl = ""
+        _framingGoodSinceMs = 0
+        _lastFrameLookingAway = false
+        _latestFrameShifted = false
+        liveMeters = ({})
+        distanceCm = 0
+        _lastFrameMs = now
+        // Only on entry: later reports mustn't erase idle/lock away time
+        // the ergonomics tick keeps measuring meanwhile.
+        if (!wasBlocked) Model.markCameraBlocked(_state)
+        framingStaleTimer.restart()
+        syncSnapshot()
+        return
+      }
+      var d = Number(msg.distanceCm)
+      distanceCm = isFinite(d) && d > 0 && !msg.lookingAway ? d : 0
+      liveStaleTimer.restart()
       framingOk = !!msg.framingOk
       _lastFrameLookingAway = msg.lookingAway === true
       _latestFrameShifted = msg.setupShifted === true
@@ -1042,6 +1083,19 @@ Item {
     onTriggered: root.framingOk = false
   }
 
+  // Frames stopped without a status change (stall): the last distance
+  // reading is no longer live. (A shutter diagnosis stays until a fresh
+  // frame or a status change replaces it, holding the ergonomics clock.)
+  Timer {
+    id: liveStaleTimer
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      root.distanceCm = 0
+      root.liveMeters = ({})
+    }
+  }
+
   function startAutoCooldown(ms) {
     autoCalCooldownTimer.interval = ms
     autoCalCooldownTimer.restart()
@@ -1100,7 +1154,9 @@ Item {
         root.snoozeUntilMs = 0
         root.sendWorkerConfig()
       }
-      var active = !root.shouldPauseCamera && root.workerStatus === "running"
+      // A closed shutter holds the sitting streak: presence is unknown.
+      var active = !root.shouldPauseCamera && root.workerStatus === "running" && !root.cameraBlocked
+       
       var userAway = root.isLocked || root.isUserIdle
       var events = Model.tickErgonomics(root._state, root.settings, active, now, userAway)
       for (var i = 0; i < events.length; i++) {
@@ -1467,6 +1523,8 @@ Item {
         context: {
           workerStatus: root.workerStatus,
           workerDetail: root.workerDetail,
+          cameraBlocked: root.cameraBlocked,
+          distanceCm: root.distanceCm,
           device: root.activeDevice,
           locked: root.isLocked,
           idle: root.isUserIdle,
