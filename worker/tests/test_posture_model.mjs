@@ -480,4 +480,18 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(Model.trackCameraTilt(b, tilted, BASE_NOW + 5000), false, "the shutter breaks the hold");
 }
 
-console.log("PostureModel.js tests passed (16 suites)");
+// 17. Shoulders out of view: no verdict, its own stage, recovers
+{
+  const s = Model.createState();
+  const cfg = Model.defaultSettings();
+  const red = { present: true, calibrated: true, eval: { isBad: true, primaryIssue: "turtleNeck", issues: ["turtleNeck"], severity: 2 } };
+  const cut = { present: true, calibrated: true, outOfFrame: true };
+  for (let i = 0; i < 10; i++) Model.applyFrame(s, cut, cfg, 1.0, BASE_NOW + i * 1000);
+  assert.equal(s.postureStage, "outOfFrame");
+  assert.deepEqual(s.issues, [], "no turtle neck from a guessed shoulder line");
+  assert.equal(s.present, true);
+  Model.applyFrame(s, red, cfg, 1.0, BASE_NOW + 11000);
+  assert.notEqual(s.postureStage, "outOfFrame", "back in view: tracking resumes");
+}
+
+console.log("PostureModel.js tests passed (17 suites)");

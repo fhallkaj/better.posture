@@ -1111,6 +1111,12 @@ class PostureWorker:
             tilt_deg = (tilt.rows_to_degrees(active_rows, pad_info, self.camera_fov_deg)
                         if active_rows is not None else None)
             feats = metrics.extract_features(kps)
+            # Shoulders at or below the picture's bottom edge are guessed by
+            # the model: no posture can be read from them (and a calibration
+            # mustn't learn them).
+            shoulders_visible = bool(feats) and metrics.shoulders_in_view(kps, pad_info)
+            if feats and not shoulders_visible:
+                feats = dict(feats, framingOk=False)
             framing_ok = bool(feats and feats.get("framingOk"))
             # At the desk but facing another screen: no posture verdict, and
             # not "away" either. Calibration still sees the raw frame.
@@ -1128,6 +1134,8 @@ class PostureWorker:
                     metrics.facing_elsewhere(feats, ref, x_bounds) for ref in refs
                 ))
             )
+
+            out_of_frame = bool(feats) and not shoulders_visible and not looking_away and not self.calibrating_mode
 
             payload: Dict[str, Any] = {
                 "type": "frame",
@@ -1162,6 +1170,13 @@ class PostureWorker:
                 self.smoothed = None
                 self.smoothed_ref = None
                 payload["lookingAway"] = True
+                payload["calibrated"] = self.mode in self.baselines
+            elif out_of_frame:
+                # At the desk, head in view, shoulders cut off by the bottom
+                # edge (e.g. standing at a raised laptop): no verdict.
+                self.smoothed = None
+                self.smoothed_ref = None
+                payload["outOfFrame"] = True
                 payload["calibrated"] = self.mode in self.baselines
             elif feats:
                 # Raw average: used as-is for a baseline whose lid angle isn't

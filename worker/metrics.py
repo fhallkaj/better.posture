@@ -515,6 +515,26 @@ def evaluate_posture(
     }
 
 
+def shoulders_in_view(
+    keypoints: Sequence[Sequence[float]], pad_info: Any, margin: float = 0.04
+) -> bool:
+    """Both shoulders inside the real picture, clear of its bottom edge.
+
+    Keypoints live in a letterboxed square, so the picture's bottom edge is at
+    (pad_top + h) / side, not 1.0. A shoulder at (or past) that edge is the
+    model's guess for a body part it can't see: shoulder width and height,
+    and every posture ratio built on them, are meaningless then.
+    """
+    try:
+        pad_top, _pl, h, w = (int(v) for v in pad_info)
+        side = float(max(h, w))
+        bottom = (pad_top + h) / side - margin * (h / side)
+        ys = [float(keypoints[i][0]) for i in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER)]
+    except (TypeError, ValueError, ZeroDivisionError, IndexError):
+        return True  # unknown geometry: don't block on it
+    return max(ys) <= bottom
+
+
 def suggest_posture_mode(
     features: Dict[str, Any],
     baselines: Dict[str, Dict[str, float]],

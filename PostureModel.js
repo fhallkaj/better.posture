@@ -141,7 +141,7 @@ function last7Days(statsStore, nowMs) {
 
 function createState() {
   return {
-    postureStage: "good",        // good | grace | amber | red | away | elsewhere | uncalibrated
+    postureStage: "good",        // good | grace | amber | red | away | elsewhere | outOfFrame | uncalibrated
     elsewhereSec: 0,
     primaryIssue: "none",
     issues: [],
@@ -212,7 +212,9 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
   // At the desk but facing another screen (half a face in view): still
   // sitting, so no break is credited, but posture can't be judged. A short
   // glance keeps the current stage; a sustained one shows "elsewhere".
-  if (frame.lookingAway) {
+  // Shoulders cut off by the frame's bottom edge: same handling, its own
+  // stage so the user is told how to fix the view.
+  if (frame.lookingAway || frame.outOfFrame) {
     state.elsewhereSec = (Number(state.elsewhereSec) || 0) + dt
     // No sit/stand evidence while facing elsewhere: drop any pending switch.
     state.modeSwitchCandidate = ""
@@ -229,7 +231,7 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
     if (state.elsewhereSec >= ELSEWHERE_AFTER_SEC) {
       state.goodRecoverySec = 0
       state.badDurationSec = 0
-      state.postureStage = "elsewhere"
+      state.postureStage = frame.outOfFrame ? "outOfFrame" : "elsewhere"
       state.primaryIssue = "none"
       state.issues = []
       state.severity = 0
@@ -237,7 +239,7 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
     }
     return events
   }
-  if (state.postureStage === "elsewhere") state.postureStage = "good"
+  if (state.postureStage === "elsewhere" || state.postureStage === "outOfFrame") state.postureStage = "good"
   state.elsewhereSec = 0
 
   // Auto sit-stand baseline detection with 6s hold hysteresis
@@ -576,7 +578,7 @@ function trackSetupDrift(state, frame, nowMs) {
   // is kept, but no time is credited across the glance (only intervals
   // between two consecutive shifted frames count), and it isn't time back in
   // place.
-  if (frame && frame.present && frame.lookingAway) {
+  if (frame && frame.present && (frame.lookingAway || frame.outOfFrame)) {
     if (state.driftLastFrameMs && nowMs - state.driftLastFrameMs >= DRIFT_ABSENT_RESET_MS) resetSetupDrift(state)
     state.driftLastFrameMs = nowMs
     state.driftPrevShifted = false

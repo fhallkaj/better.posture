@@ -625,7 +625,7 @@ Item {
       return
     }
     if (!hasActiveBaseline || shouldPauseCamera || overlaySuppressed || calibrationOpen || wakeOverlay.opened) return
-    if (!userPresent || _lastFrameLookingAway || postureStage === "elsewhere" || workerStatus !== "running") return
+    if (!userPresent || _lastFrameLookingAway || postureStage === "elsewhere" || postureStage === "outOfFrame" || workerStatus !== "running") return
     var why = pendingWakePrompt ? "wake" : "drift"
     // A drift prompt needs one of its reasons to still be visible right now.
     var shiftNow = _shiftPromptPending && _latestFrameShifted && nowMs - _lastShiftedFrameMs <= 2000
@@ -1024,7 +1024,8 @@ Item {
       distanceCm = isFinite(d) && d > 0 && !msg.lookingAway ? d : 0
       liveStaleTimer.restart()
       framingOk = !!msg.framingOk
-      _lastFrameLookingAway = msg.lookingAway === true
+      // Facing elsewhere or shoulders out of view: seen, but no verdict.
+      _lastFrameLookingAway = msg.lookingAway === true || msg.outOfFrame === true
       // Queued prompt reasons whose evidence went stale (e.g. across a suspend)
       // expire before this frame can refresh their timestamps.
       if (_shiftPromptPending && now - _lastShiftedFrameMs >= driftPromptExpiryMs) _shiftPromptPending = false

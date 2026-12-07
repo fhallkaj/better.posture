@@ -7,6 +7,7 @@
   "state.red": "Fix posture",
   "state.away": "Away from desk",
   "state.elsewhere": "Facing another screen",
+  "state.outOfFrame": "Shoulders out of view: tilt the screen down or step back",
   "state.paused": "Paused",
   "state.snoozed": "Snoozed",
   "state.cameraBusy": "Camera in use",
