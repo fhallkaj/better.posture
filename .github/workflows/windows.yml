@@ -1,0 +1,154 @@
+name: Windows app
+
+on:
+  push:
+    branches: [main, windows-port]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-linux:
+    # Shared worker/model tests and the Windows app's Qt tests on Linux
+    # (scripts/verify.sh also needs the omarchy CLI, which CI doesn't have).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Qt runtime libraries
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3
+      - run: python -m pip install -r windows/requirements.txt
+      - name: Worker tests
+        run: python -m unittest discover -s worker/tests -p "test_*.py" -v
+      - name: PostureModel.js tests
+        run: node worker/tests/test_posture_model.mjs
+      - name: Windows app tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s windows/tests -t windows/tests -v
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: python -m pip install -r windows/requirements.txt "pyinstaller>=6.6"
+      - name: Worker tests
+        run: python -m unittest discover -s worker/tests -p "test_*.py" -v
+      - name: PostureModel.js tests
+        run: node worker/tests/test_posture_model.mjs
+      - name: Windows app tests (real Win32 sensors, job objects, named pipes)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest discover -s windows/tests -t windows/tests -v
+      - name: Build
+        run: python -m PyInstaller --noconfirm --clean --distpath windows/dist --workpath windows/build windows/better-posture.spec
+      - name: Smoke test the packaged app
+        shell: pwsh
+        env:
+          # No QT_QPA_PLATFORM override: the native qwindows plugin must load.
+          # The runner's service session has no usable lock state.
+          BETTER_POSTURE_DEV_UNLOCKED: "1"
+        run: |
+          $exe = Resolve-Path windows/dist/better-posture/better-posture.exe
+          function Run-Cli($cliArgs) {
+            $p = Start-Process -FilePath $exe -ArgumentList $cliArgs -PassThru -NoNewWindow `
+                 -RedirectStandardOutput cli.out -RedirectStandardError cli.err
+            if (-not $p.WaitForExit(30000)) { $p.Kill(); throw "timed out: $cliArgs" }
+            $p.WaitForExit()  # also waits for the redirected output to be written
+            $out = "$(Get-Content cli.out -Raw)"
+            $err = "$(Get-Content cli.err -Raw)"
+            Write-Host "> $cliArgs -> exit $($p.ExitCode): $out $err"
+            # Out is stdout alone (the protocol); Err only for messages.
+            return @{ Code = $p.ExitCode; Out = $out; All = "$out$err" }
+          }
+          # The bundled worker must import its whole stack (cv2, onnxruntime, numpy).
+          $r = Run-Cli "--worker --check-deps"
+          if ($r.Code -ne 0 -or $r.Out -notmatch '"ok":\s*true') { throw "bundled worker deps check failed" }
+          # The bundled model is the pinned MoveNet file (hash kept in scripts/verify.sh)...
+          $model = Resolve-Path windows/dist/better-posture/_internal/models/movenet_singlepose_lightning.onnx
+          $pinned = [regex]::Match((Get-Content scripts/verify.sh -Raw), 'EXPECTED_SHA="([0-9a-f]{64})"').Groups[1].Value
+          if (-not $pinned) { throw "no pinned model hash in scripts/verify.sh" }
+          $actual = (Get-FileHash $model -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $pinned) { throw "bundled model hash $actual != pinned $pinned" }
+          # No GPL-only Qt modules under the LGPL notice (the spec filters them).
+          $gpl = Get-ChildItem -Recurse windows/dist/better-posture | Where-Object { $_.Name -match 'VirtualKeyboard|QuickTimeline|WaylandCompositor|Quick3D|Charts|DataVisualization|Qt6Graphs|opencv_videoio_ffmpeg' }
+          if ($gpl) { throw "Unwanted (GPL-only Qt / unused FFmpeg) binaries in the bundle: $($gpl.FullName -join ', ')" }
+          # Third-party notices travel with the binaries.
+          foreach ($n in @("licenses/pyinstaller", "licenses/README.txt", "licenses/VERSIONS.txt", "licenses/Python/LICENSE.txt", "licenses/LGPL-3.0-only.txt", "licenses/onnxruntime/onnxruntime/ThirdPartyNotices.txt", "licenses/onnxruntime/onnxruntime/LICENSE", "models/LICENSE-APACHE-2.0.txt")) {
+            if (-not (Test-Path (Join-Path windows/dist/better-posture/_internal $n))) { throw "bundle misses $n" }
+          }
+          # ...and the worker loads it: it sends "ready" before it needs a camera.
+          $psi = [System.Diagnostics.ProcessStartInfo]::new($exe.Path, "--worker --model `"$model`"")
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardInput = $true
+          $psi.RedirectStandardOutput = $true
+          $w = [System.Diagnostics.Process]::Start($psi)
+          $ready = $false
+          $deadline = (Get-Date).AddSeconds(60)
+          while (-not $ready) {
+            # One read at a time, waited for until the overall deadline.
+            $read = $w.StandardOutput.ReadLineAsync()
+            $left = [int][Math]::Max(0, ($deadline - (Get-Date)).TotalMilliseconds)
+            if (-not $read.Wait($left)) { break }
+            if ($null -eq $read.Result) { break }  # worker exited
+            Write-Host "worker: $($read.Result)"
+            try { $msg = $read.Result | ConvertFrom-Json } catch { continue }
+            if ($msg.type -eq "ready") { $ready = $true }
+            elseif ($msg.type -eq "status" -and $msg.status -eq "error") { break }
+          }
+          $w.StandardInput.Close()  # EOF: the worker must quit on its own
+          if (-not $w.WaitForExit(15000)) { $w.Kill(); throw "bundled worker ignored stdin EOF" }
+          if (-not $ready) { throw "bundled worker did not load the model" }
+          if ($w.ExitCode -ne 0) { throw "bundled worker exited with $($w.ExitCode) on EOF" }
+          $r = Run-Cli "help"
+          if ($r.Code -ne 0 -or $r.All -notmatch "usage:") { throw "help failed" }
+          $r = Run-Cli "status"
+          if ($r.Code -ne 1 -or $r.All -notmatch "not running") { throw "status without app should fail" }
+          $app = Start-Process -FilePath $exe -PassThru
+          # Wait until the tray's own worker has reported (workerStatus leaves
+          # "starting" only on a worker message or exit). No camera on CI: a
+          # camera error is fine; missing packages or a model error are not.
+          $status = $null
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep -Seconds 1
+            $r = Run-Cli "status"
+            if ($r.Code -ne 0) { continue }
+            $status = $r.Out | ConvertFrom-Json
+            # Only a status the worker itself reports counts.
+            if (@("running", "paused", "camera_busy", "error") -contains $status.context.workerStatus) { break }
+          }
+          if (-not $status) { throw "app did not answer status" }
+          $ctx = $status.context
+          if (@("running", "paused", "camera_busy", "error") -notcontains $ctx.workerStatus) {
+            throw "the tray's worker never reported (workerStatus: '$($ctx.workerStatus)')"
+          }
+          if ($ctx.missingPackages.Count -gt 0) { throw "bundle misses: $($ctx.missingPackages)" }
+          if ($ctx.workerStatus -eq "error" -and $ctx.workerDetail -notmatch "camera|Camera|device") {
+            throw "worker error: $($ctx.workerDetail)"
+          }
+          $r = Run-Cli "quit"
+          if ($r.Code -ne 0) { throw "quit failed" }
+          if (-not $app.WaitForExit(15000)) { $app.Kill(); throw "app did not exit" }
+          if ($app.ExitCode -ne 0) { throw "app exited with $($app.ExitCode) after quit" }
+          Start-Sleep -Seconds 2
+          $left = Get-Process better-posture -ErrorAction SilentlyContinue
+          if ($left) { throw "worker left running after quit: $($left.Id)" }
+          Get-Content "$env:LOCALAPPDATA/better.posture/worker-stderr.log" -ErrorAction SilentlyContinue
+      - uses: actions/upload-artifact@v4
+        with:
+          name: better-posture-windows
+          path: windows/dist/better-posture/
+          if-no-files-found: error

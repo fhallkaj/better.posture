@@ -37,6 +37,7 @@
       "edgeOpacity": 0.52,
       "edgeThickness": 56,
       "distanceUnit": "m",
+      "cameraFovDeg": 70,
       "soundCues": true,
       "recalibrateOnWake": true,
       "showBarTimer": true,
@@ -110,7 +111,17 @@
           "ft"
         ],
         "defaultValue": "m",
-        "description": "Display 20-20-20 eye break distance in meters (6 m) or feet (20 ft)."
+        "description": "Units for the 20-20-20 eye break distance (6 m / 20 ft) and for your screen distance (cm / in)."
+      },
+      {
+        "key": "cameraFovDeg",
+        "type": "integer",
+        "label": "Webcam field of view (degrees)",
+        "min": 40,
+        "max": 120,
+        "step": 1,
+        "defaultValue": 70,
+        "description": "Horizontal view angle of your webcam, used to estimate screen distance. Most laptop webcams are 60–80°; if the shown distance is off, raise this when it reads too far and lower it when it reads too close."
       },
       {
         "key": "soundCues",

@@ -125,7 +125,9 @@ Column {
         MouseArea {
           anchors.fill: parent
           cursorShape: Qt.PointingHandCursor
-          enabled: !root.running
+          // Fixed while a capture runs or awaits review ("Keep anyway" saves
+          // the reviewed capture under its own mode).
+          enabled: !root.running && !(root.service && root.service.pendingBaseline)
           onClicked: if (root.service) root.service.calibrationMode = modelData.id
         }
       }
@@ -155,7 +157,9 @@ Column {
     PlainText {
       anchors.centerIn: parent
       visible: !root.service || root.service.previewFrameUrl === ""
-      text: root.service && root.service.workerStatus === "camera_busy"
+      text: root.service && root.service.cameraBlocked
+        ? tr.t("state.cameraBlocked")
+        : root.service && root.service.workerStatus === "camera_busy"
         ? tr.t("state.cameraBusy")
         : "..."
       color: root.dim

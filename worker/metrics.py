@@ -264,6 +264,10 @@ def assess_baseline(
         warnings.append({"code": "headLow", "value": round(neck, 2)})
     if sh_w is not None and sh_w > q["max_shoulder_width"]:
         warnings.append({"code": "tooClose", "value": round(sh_w * 100)})
+    else:
+        dist = f(baseline, "distanceCm")
+        if dist is not None and 0 < dist < DISTANCE["baselineWarnCm"]:
+            warnings.append({"code": "tooCloseCm", "value": round(dist)})
     return warnings
 
 
@@ -299,10 +303,122 @@ def smooth_features(
     return smoothed
 
 
+# Fields evaluate_posture() reads unconditionally from a baseline.
+REQUIRED_BASELINE_KEYS = ("shoulderWidth", "headToShoulderRatio", "neckLengthNorm", "noseY", "shoulderMidY")
+# Read with a default when absent, but must be numbers when present.
+OPTIONAL_BASELINE_KEYS = ("eyeRollDeg", "shoulderTiltDeg")
+
+
+def valid_baseline(baseline: Any) -> bool:
+    """True when a stored baseline has every required field as a finite number."""
+    if not isinstance(baseline, dict):
+        return False
+    for k in REQUIRED_BASELINE_KEYS + OPTIONAL_BASELINE_KEYS:
+        if k not in baseline and k in OPTIONAL_BASELINE_KEYS:
+            continue  # older baselines predate these
+        v = baseline.get(k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return False
+        try:
+            if not math.isfinite(v):
+                return False
+        except OverflowError:  # an int too large for a float
+            return False
+    return True
+
+
+# Absolute screen distance from one webcam. Adult interpupillary distance is
+# about 63 mm (SD ~4 mm), and MoveNet's eye points sit close to the pupils
+# when facing the camera, so the eye span in pixels plus the camera's
+# horizontal field of view gives the distance. The FOV isn't reported by
+# webcams; a wrong guess scales every reading by the same factor (roughly
+# +/-15-20% across typical laptop cameras), which is why it is a setting.
+DISTANCE = {
+    "ipdMm": 63.0,
+    "defaultHfovDeg": 70.0,
+    "minHfovDeg": 40.0,
+    "maxHfovDeg": 120.0,
+    "recommendedMinCm": 50.0,   # about an arm's length
+    "recommendedMaxCm": 75.0,
+    "tooCloseSpanCm": 10.0,     # proximity score reaches 1.0 at 40 cm
+    "baselineWarnCm": 45.0,     # a baseline captured closer than this is flagged
+    # The eye span assumes a frontal view; turning the head (or a camera off
+    # to the side) shortens it and would read as farther away.
+    "maxNoseOffset": 0.20,      # eye widths, along the eye line
+}
+
+
+# Beyond this lid tilt the correction is only approximate (and near the
+# tracker's range), so a quick recalibration is offered instead.
+TILT_PROMPT_DEG = 8.0
+_VERTICAL_KEYS = ("noseY", "eyeMidY", "shoulderMidY")
+
+
+def untilt_features(features: Dict[str, Any], dy: Optional[float]) -> Dict[str, Any]:
+    """Features with a camera-pitch shift removed from the vertical positions.
+
+    dy is the background's downward shift in square keypoint space. Ratios
+    (neck length, head/shoulder size) are unaffected by a small pitch.
+    """
+    if dy is None or not math.isfinite(dy) or dy == 0:
+        return features
+    out = dict(features)
+    for k in _VERTICAL_KEYS:
+        v = out.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+            out[k] = float(v) - dy
+    return out
+
+
+def frontal_for_distance(features: Optional[Dict[str, Any]]) -> bool:
+    """True when the face is square-on enough for the eye-span estimate."""
+    if not features:
+        return False
+    off = _nose_offset_along_eyes(features)
+    return off is not None and abs(off) <= DISTANCE["maxNoseOffset"]
+
+
+def estimate_distance_cm(
+    eye_width: Any, pad_info: Optional[Sequence[int]], hfov_deg: Any = DISTANCE["defaultHfovDeg"]
+) -> Optional[float]:
+    """Eye-to-camera distance in cm, or None when it can't be estimated.
+
+    eye_width is in the square padded keypoint space (1.0 = the longer image
+    side); pad_info is (pad_top, pad_left, height, width) of the real image.
+    """
+    try:
+        _pad_top, _pad_left, h, w = (int(v) for v in pad_info)  # type: ignore[union-attr]
+        ew = float(eye_width)
+        fov = float(hfov_deg)
+    except (TypeError, ValueError):
+        return None
+    side = float(max(h, w))
+    if side <= 0 or w <= 0 or not math.isfinite(ew) or ew <= 0 or not math.isfinite(fov):
+        return None
+    fov = min(DISTANCE["maxHfovDeg"], max(DISTANCE["minHfovDeg"], fov))
+    focal_px = (w / 2.0) / math.tan(math.radians(fov) / 2.0)
+    cm = focal_px * DISTANCE["ipdMm"] / (ew * side) / 10.0
+    return round(cm, 1) if 10.0 <= cm <= 400.0 else None
+
+
+def frame_is_dark(frame: Any) -> bool:
+    """True for an (almost) all-black image: a closed privacy shutter or a
+    camera kill switch. A few hot pixels are tolerated; a dim room still has
+    a real share of brighter pixels."""
+    try:
+        sample = frame[::4, ::4]  # every 16th pixel is plenty for this
+        if float(sample.mean()) >= 2.0:
+            return False
+        return float((sample > 32).mean()) < 0.002
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return False
+
+
 def evaluate_posture(
     features: Dict[str, Any],
     baseline: Dict[str, float],
     sensitivity: str = "balanced",
+    distance_cm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Compare smoothed live features against the active calibrated baseline."""
     cfg = SENSITIVITY_THRESHOLDS.get(sensitivity, SENSITIVITY_THRESHOLDS["balanced"])
@@ -345,6 +461,11 @@ def evaluate_posture(
     # 4. Screen proximity (whole upper body leaning too close to screen)
     proximity_growth = (float(features["shoulderWidth"]) / base_sh_w) - 1.0
     proximity_score = max(0.0, proximity_growth) / cfg["proximity_growth"]
+    # ...or simply closer than the recommended minimum, even when the
+    # baseline itself was captured too close.
+    if distance_cm is not None and math.isfinite(distance_cm) and distance_cm > 0:
+        close_score = max(0.0, DISTANCE["recommendedMinCm"] - distance_cm) / DISTANCE["tooCloseSpanCm"]
+        proximity_score = max(proximity_score, close_score)
 
     scores = {
         "turtleNeck": turtle_score,
@@ -388,15 +509,102 @@ def evaluate_posture(
                 "score": round(min(2.0, proximity_score), 3),
                 "value": round(proximity_pct, 1),
                 "unit": "%",
+                **({"cm": round(distance_cm)} if distance_cm is not None and math.isfinite(distance_cm) else {}),
             },
         },
     }
+
+
+def shoulders_in_view(
+    keypoints: Sequence[Sequence[float]], pad_info: Any, margin: float = 0.04
+) -> bool:
+    """Both shoulders inside the real picture, clear of its bottom edge.
+
+    Keypoints live in a letterboxed square, so the picture's bottom edge is at
+    (pad_top + h) / side, not 1.0. A shoulder at (or past) that edge is the
+    model's guess for a body part it can't see: shoulder width and height,
+    and every posture ratio built on them, are meaningless then.
+    """
+    try:
+        pad_top, _pl, h, w = (int(v) for v in pad_info)
+        side = float(max(h, w))
+        bottom = (pad_top + h) / side - margin * (h / side)
+        ys = [float(keypoints[i][0]) for i in (KP_LEFT_SHOULDER, KP_RIGHT_SHOULDER)]
+    except (TypeError, ValueError, ZeroDivisionError, IndexError):
+        return True  # unknown geometry: don't block on it
+    return max(ys) <= bottom
+
+
+def shoulders_cropped(keypoints: Sequence[Sequence[float]], pad_info: Any,
+                      face_min_conf: float = 0.26,
+                      x_bounds: Tuple[float, float] = (0.0, 1.0),
+                      baselines: Optional[Sequence[Optional[Dict[str, Any]]]] = None) -> bool:
+    """Facing the camera (nose and both eyes clear) with the shoulders at or
+    past the picture's bottom edge, whether or not the model was confident
+    about them: the user should tilt the screen down or step back."""
+    face = face_features(keypoints, face_min_conf)
+    if face is None:
+        return False
+    # Facing this camera: a head turned to another screen is "elsewhere".
+    # Judged as facing_elsewhere() does, against each applicable calibration:
+    # head turn relative to the calibrated angle (skipped for an old
+    # baseline without the geometry; absolute without a calibration), and an
+    # edge position only counts as "off to the side" away from the
+    # calibrated spot.
+    off = _nose_offset_along_eyes(face)
+    if off is None:
+        return False
+    x0, x1 = x_bounds
+    m = ATTENTION["edgeMargin"] * max(1e-4, x1 - x0)
+    at_edge = not (x0 + m <= face["eyeMidX"] <= x1 - m)
+    refs = [b for b in (baselines or []) if b] or [None]
+    facing = False
+    for ref in refs:
+        base_off = _nose_offset_along_eyes(ref) if ref else 0.0
+        turn_ok = base_off is None or abs(off - base_off) <= ATTENTION["maxNoseOffset"]
+        edge_ok = not at_edge
+        if at_edge and ref:
+            try:
+                edge_ok = abs(face["eyeMidX"] - float(ref["eyeMidX"])) < ATTENTION["sameSpotX"]
+            except (KeyError, TypeError, ValueError):
+                edge_ok = False
+        if turn_ok and edge_ok:
+            facing = True
+    if not facing:
+        return False
+    return not shoulders_in_view(keypoints, pad_info)
+
+
+def face_features(keypoints: Sequence[Sequence[float]], min_conf: float = 0.26) -> Optional[Dict[str, Any]]:
+    """Eye and nose geometry alone (no shoulders needed), for the frontal
+    check and the eye-span distance estimate."""
+    try:
+        nose, l_eye, r_eye = (keypoints[i] for i in (KP_NOSE, KP_LEFT_EYE, KP_RIGHT_EYE))
+        if any(float(kp[2]) < min_conf for kp in (nose, l_eye, r_eye)):
+            return None
+        l_xy = (float(l_eye[1]), float(l_eye[0]))
+        r_xy = (float(r_eye[1]), float(r_eye[0]))
+        eye_width = _dist(l_xy, r_xy)
+        if eye_width < 0.01:
+            return None
+        return {
+            "eyeWidth": eye_width,
+            "eyeMidX": 0.5 * (l_xy[0] + r_xy[0]),
+            "eyeMidY": 0.5 * (l_xy[1] + r_xy[1]),
+            "noseX": float(nose[1]),
+            "noseY": float(nose[0]),
+            "eyeRollDeg": _horizontal_angle_deg(l_xy, r_xy),
+        }
+    except (IndexError, TypeError, ValueError):
+        return None
 
 
 def suggest_posture_mode(
     features: Dict[str, Any],
     baselines: Dict[str, Dict[str, float]],
     current_mode: str,
+    features_by_mode: Optional[Dict[str, Dict[str, Any]]] = None,
+    baseline_shift_by_mode: Optional[Dict[str, float]] = None,
 ) -> str:
     """Suggest 'seated' or 'standing' when both baselines exist and geometry
     unambiguously matches the other baseline (used for sit-stand desk detection).
@@ -406,15 +614,23 @@ def suggest_posture_mode(
     if not seated or not standing:
         return current_mode
 
-    def _dist_to(base: Dict[str, float]) -> float:
-        dy = abs(float(features["shoulderMidY"]) - float(base["shoulderMidY"]))
-        dw = abs(float(features["shoulderWidth"]) - float(base["shoulderWidth"]))
-        dny = abs(float(features["noseY"]) - float(base["noseY"]))
+    # Each baseline may have been captured at a different lid angle: compare
+    # against it in its own (tilt-corrected) coordinates.
+    def _dist_to(base: Dict[str, float], mode: str) -> float:
+        f = (features_by_mode or {}).get(mode, features)
+        dy = abs(float(f["shoulderMidY"]) - float(base["shoulderMidY"]))
+        dw = abs(float(f["shoulderWidth"]) - float(base["shoulderWidth"]))
+        dny = abs(float(f["noseY"]) - float(base["noseY"]))
         return 1.2 * dy + 0.8 * dny + 1.0 * dw
 
-    d_seated = _dist_to(seated)
-    d_standing = _dist_to(standing)
-    sep = abs(float(seated["shoulderMidY"]) - float(standing["shoulderMidY"])) + abs(
+    d_seated = _dist_to(seated, "seated")
+    d_standing = _dist_to(standing, "standing")
+    # Separation in a common lid reference when both capture angles are known
+    # (each baseline minus the vertical shift its lid angle caused).
+    shifts = baseline_shift_by_mode or {}
+    s_off = shifts.get("seated", 0.0) if "standing" in shifts else 0.0
+    t_off = shifts.get("standing", 0.0) if "seated" in shifts else 0.0
+    sep = abs((float(seated["shoulderMidY"]) - s_off) - (float(standing["shoulderMidY"]) - t_off)) + abs(
         float(seated["shoulderWidth"]) - float(standing["shoulderWidth"])
     )
     if sep < 0.04:

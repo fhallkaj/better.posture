@@ -1,0 +1,9 @@
+# Runtime dependencies for the Windows app (Python 3.11+, as onnxruntime 1.32 needs).
+PySide6-Essentials>=6.6
+# 1.32+: verified to honour ORT_DISABLE_TELEMETRY set before import (the
+# worker sets it), so not even an initialization event is sent.
+onnxruntime>=1.32
+opencv-python-headless>=4.8
+numpy>=1.24
+# Optional: real camera names in the camera picker (DirectShow enumeration).
+pygrabber>=0.2; sys_platform == "win32"

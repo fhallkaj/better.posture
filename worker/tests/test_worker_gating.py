@@ -1,5 +1,6 @@
 import os
 import sys
+import types
 import unittest
 from unittest import mock
 
@@ -11,6 +12,161 @@ if WORKER_DIR not in sys.path:
     sys.path.insert(0, WORKER_DIR)
 
 import posture_worker
+
+
+class OnnxRuntimeTelemetryTests(unittest.TestCase):
+    def setUp(self):
+        self.real_version = posture_worker._installed_onnxruntime_version
+        # The fake runtimes stand in for a qualifying install on any host
+        # (the version gate itself is tested separately).
+        patcher = mock.patch.object(posture_worker, "_installed_onnxruntime_version", return_value="1.32.0")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_telemetry_is_disabled_on_every_import_path(self):
+        fake = types.ModuleType("onnxruntime")
+        fake.disable_telemetry_events = mock.Mock()
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake}):
+            self.assertIs(posture_worker.import_onnxruntime(), fake)
+            self.assertEqual(fake.disable_telemetry_events.call_count, 1)
+            posture_worker.check_dependencies()  # the --check-deps path
+            self.assertEqual(fake.disable_telemetry_events.call_count, 2)
+
+    def test_telemetry_env_is_set_before_the_runtime_initializes(self):
+        import importlib.abc
+        import importlib.machinery
+
+        seen = {}
+
+        class Loader(importlib.abc.Loader):
+            def create_module(self, spec):
+                return None
+
+            def exec_module(self, module):  # the runtime's native init runs here
+                seen["env"] = os.environ.get("ORT_DISABLE_TELEMETRY")
+                module.disable_telemetry_events = lambda: None
+
+        class Finder(importlib.abc.MetaPathFinder):
+            def find_spec(self, name, path=None, target=None):
+                if name == "onnxruntime":
+                    return importlib.machinery.ModuleSpec(name, Loader())
+                return None
+
+        saved = sys.modules.pop("onnxruntime", None)
+        finder = Finder()
+        sys.meta_path.insert(0, finder)
+        try:
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ORT_DISABLE_TELEMETRY", None)
+                posture_worker.import_onnxruntime()
+        finally:
+            sys.meta_path.remove(finder)
+            sys.modules.pop("onnxruntime", None)
+            if saved is not None:
+                sys.modules["onnxruntime"] = saved
+        self.assertEqual(seen.get("env"), "1")
+
+    def test_model_loading_disables_telemetry_before_the_session(self):
+        state = {"disabled": False}
+        fake = types.ModuleType("onnxruntime")
+        fake.disable_telemetry_events = lambda: state.update(disabled=True)
+        fake.SessionOptions = lambda: mock.MagicMock()
+        fake.ExecutionMode = types.SimpleNamespace(ORT_SEQUENTIAL=0)
+        fake.GraphOptimizationLevel = types.SimpleNamespace(ORT_ENABLE_ALL=99)
+
+        def session(*_a, **_kw):
+            self.assertTrue(state["disabled"], "session created before telemetry was disabled")
+            s = mock.Mock()
+            s.get_inputs.return_value = [types.SimpleNamespace(name="in", type="tensor(int32)", shape=[1, 192, 192, 3])]
+            s.get_outputs.return_value = [types.SimpleNamespace(name="out")]
+            return s
+
+        fake.InferenceSession = session
+        cv2 = types.ModuleType("cv2")
+        cv2.setNumThreads = lambda n: None
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake, "cv2": cv2}):
+            engine = posture_worker.PoseEngine("model.onnx")
+        self.assertEqual(engine.input_size, 192)
+
+    def test_windows_rejects_old_runtimes_before_importing_them(self):
+        imported = []
+        fake = types.ModuleType("onnxruntime")
+        fake.disable_telemetry_events = lambda: None
+
+        def version():
+            return current["v"]
+
+        current = {}
+        real_import = __import__
+
+        def guard(name, *a, **kw):
+            if name == "onnxruntime":
+                imported.append(name)
+                return fake
+            return real_import(name, *a, **kw)
+
+        with mock.patch.object(posture_worker.sys, "platform", "win32"), \
+                mock.patch.object(posture_worker, "_installed_onnxruntime_version", side_effect=version), \
+                mock.patch("builtins.__import__", side_effect=guard):
+            for v in (None, "1.17.3", "1.31.9", "1.4", "dev", "1.32.0rc1", "1.32rc1", "1.32.0.dev1", "1.32.0b2"):
+                current["v"] = v
+                with self.assertRaises(ImportError, msg=v):
+                    posture_worker.import_onnxruntime()
+            self.assertEqual(imported, [])  # rejected without ever importing
+            for v in ("1.32.0", "1.32", "1.32.0.post1", "1.32.1rc1", "1.40.1", "2.0.0rc1", "1.32.0+cpu"):
+                current["v"] = v
+                self.assertIs(posture_worker.import_onnxruntime(), fake)
+
+    def test_version_comes_from_the_package_python_would_import(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            pkg = os.path.join(d, "onnxruntime")
+            os.makedirs(pkg)
+            with open(os.path.join(pkg, "__init__.py"), "w") as f:
+                f.write('__version__ = "1.17.1"\nraise SystemExit("must not be imported")\n')
+            saved = sys.modules.pop("onnxruntime", None)
+            sys.path.insert(0, d)
+            try:
+                # A stale package on the import path wins over any metadata.
+                self.assertEqual(self.real_version(), "1.17.1")
+                self.assertNotIn("onnxruntime", sys.modules)
+            finally:
+                sys.path.remove(d)
+                if saved is not None:
+                    sys.modules["onnxruntime"] = saved
+
+    def test_version_needs_the_build_info_to_agree(self):
+        import tempfile
+
+        for init_v, build_v, want in (("1.32.0", "1.32.0", "1.32.0"), ("1.32.0", "1.32.0rc1", None),
+                                      ("1.31.0", "1.32.0", None), ("1.32.0", None, "1.32.0")):
+            with tempfile.TemporaryDirectory() as d:
+                pkg = os.path.join(d, "onnxruntime")
+                os.makedirs(os.path.join(pkg, "capi"))
+                with open(os.path.join(pkg, "__init__.py"), "w") as f:
+                    f.write('__version__ = "%s"\n' % init_v)
+                if build_v is not None:
+                    with open(os.path.join(pkg, "capi", "build_and_package_info.py"), "w") as f:
+                        f.write("package_name = 'onnxruntime'\n__version__ = '%s'\n" % build_v)
+                saved = sys.modules.pop("onnxruntime", None)
+                sys.path.insert(0, d)
+                try:
+                    self.assertEqual(self.real_version(), want, (init_v, build_v))
+                finally:
+                    sys.path.remove(d)
+                    if saved is not None:
+                        sys.modules["onnxruntime"] = saved
+
+    def test_runtimes_without_the_switch(self):
+        fake = types.ModuleType("onnxruntime")
+        with mock.patch.dict(sys.modules, {"onnxruntime": fake}):
+            with mock.patch.object(posture_worker.sys, "platform", "linux"):
+                self.assertIs(posture_worker.import_onnxruntime(), fake)
+            with mock.patch.object(posture_worker.sys, "platform", "win32"):
+                with self.assertRaises(ImportError):
+                    posture_worker.import_onnxruntime()
+                self.assertIn("onnxruntime", posture_worker.check_dependencies()[1])
 
 
 class WorkerCaptureGateTests(unittest.TestCase):
@@ -32,6 +188,21 @@ class WorkerCaptureGateTests(unittest.TestCase):
 
     def failures(self):
         return [m for m in self.emitted if m.get("type") == "calibration_failed"]
+
+    def test_damaged_baselines_are_ignored(self):
+        good = {"shoulderWidth": 0.3, "headToShoulderRatio": 0.5, "neckLengthNorm": 0.4, "noseY": 0.3, "shoulderMidY": 0.5}
+        self.configure(baselines={
+            "seated": {"shoulderWidth": 1},
+            "standing": good,
+            "lying": good,
+        })
+        self.assertEqual(self.w.baselines, {"standing": good})
+        self.configure(baselines={"seated": dict(good, noseY="0.3"), "standing": dict(good, noseY=True)})
+        self.assertEqual(self.w.baselines, {})
+        self.configure(baselines={"seated": dict(good, noseY=10 ** 400), "standing": good})
+        self.assertEqual(self.w.baselines, {"standing": good})
+        self.configure(baselines={"seated": dict(good, eyeRollDeg=None), "standing": dict(good, shoulderTiltDeg=2.0)})
+        self.assertEqual(self.w.baselines, {"standing": dict(good, shoulderTiltDeg=2.0)})
 
     def test_starts_paused_until_configured(self):
         self.assertFalse(self.w.capture_permitted())
@@ -143,6 +314,23 @@ class WorkerCaptureGateTests(unittest.TestCase):
         self.assertTrue(self.w.preview_enabled)
         self.configure(captureAllowed=True)
         self.assertTrue(self.w.capture_permitted())
+
+    def test_calibration_messages_carry_the_capture_id(self):
+        self.configure(paused=False, captureAllowed=True)
+        self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "preview": True, "captureId": 7})
+        started = [m for m in self.emitted if m.get("type") == "calibration_started"]
+        self.assertEqual(started[-1]["captureId"], 7)
+        self.w._abort_calibration("x")
+        self.assertEqual(self.failures()[-1]["captureId"], 7)
+        self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "preview": True, "captureId": 8})
+        self.w._handle_command({"cmd": "cancel_calibration"})
+        self.assertIsNone(self.w.calibration_id)
+        for bad in (True, "9", -1, 2.5):
+            self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "preview": True, "captureId": bad})
+            self.assertIsNone(self.w.calibration_id, bad)
+        self.configure(captureAllowed=False)
+        self.w._handle_command({"cmd": "start_calibration", "mode": "seated", "captureId": 9})
+        self.assertEqual(self.failures()[-1]["captureId"], 9)  # refused at start
 
     def test_headless_calibration_rejected_under_soft_pause(self):
         self.configure(paused=True, captureAllowed=True)
@@ -344,6 +532,68 @@ class WorkerCaptureGateTests(unittest.TestCase):
         self.configure(paused=True)
         self.assertIsNone(self.w.calibrating_mode)
         self.assertEqual(len(self.failures()), 1)
+
+
+
+class WorkerStdioTests(unittest.TestCase):
+    def test_exits_nonzero_without_a_protocol_channel(self):
+        with mock.patch.object(posture_worker, "_configure_stdio"), \
+             mock.patch.object(posture_worker.sys, "stdin", None), \
+             mock.patch.object(posture_worker.sys, "argv", ["w", "--model", "m.onnx"]), \
+             mock.patch.object(posture_worker, "PostureWorker") as worker:
+            with self.assertRaises(SystemExit) as cm:
+                posture_worker.main()
+        self.assertEqual(cm.exception.code, 3)
+        worker.assert_not_called()
+
+    def test_output_only_commands_need_no_stdin(self):
+        with mock.patch.object(posture_worker, "_configure_stdio"), \
+             mock.patch.object(posture_worker.sys, "stdin", None), \
+             mock.patch.object(posture_worker.sys, "argv", ["w", "--list-cameras"]), \
+             mock.patch.object(posture_worker.camera, "list_cameras", return_value=[]), \
+             mock.patch.object(posture_worker, "emit") as emitted:
+            with self.assertRaises(SystemExit) as cm:
+                posture_worker.main()
+        self.assertEqual(cm.exception.code, 0)
+        emitted.assert_called_once_with({"cameras": []})
+
+
+class WorkerCameraOpenTests(unittest.TestCase):
+    """The real _ensure_camera open path, with the backend faked."""
+
+    def setUp(self):
+        # No native OpenCV needed: _ensure_camera only uses capture constants.
+        fake_cv2 = types.SimpleNamespace(
+            CAP_PROP_FRAME_WIDTH=3, CAP_PROP_FRAME_HEIGHT=4, CAP_PROP_FPS=5, CAP_PROP_BUFFERSIZE=38
+        )
+        patcher = mock.patch.dict(sys.modules, {"cv2": fake_cv2})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_successful_open_configures_capture_and_reports_running(self):
+        emitted = []
+        cap = mock.Mock()
+        cap.isOpened.return_value = True
+        w = posture_worker.PostureWorker(model_path="unused.onnx")
+        with mock.patch.object(posture_worker, "emit", side_effect=emitted.append), \
+             mock.patch.object(posture_worker.camera, "resolve_camera_device", return_value="cam0"), \
+             mock.patch.object(posture_worker.camera, "other_process_using_device", return_value=None), \
+             mock.patch.object(posture_worker.camera, "open_capture", return_value=cap) as opener, \
+             mock.patch.object(w, "capture_permitted", return_value=True):
+            self.assertTrue(w._ensure_camera())
+        opener.assert_called_once_with("cam0")
+        self.assertIs(w.cap, cap)
+        self.assertTrue(cap.set.called)
+        self.assertIn({"type": "status", "status": "running", "device": "cam0"}, emitted)
+
+    def test_periodic_busy_check_tells_backend_we_hold_the_camera(self):
+        w = posture_worker.PostureWorker(model_path="unused.onnx")
+        w.cap = mock.Mock()
+        with mock.patch.object(posture_worker, "emit"), \
+             mock.patch.object(posture_worker.camera, "resolve_camera_device", return_value="cam0"), \
+             mock.patch.object(posture_worker.camera, "other_process_using_device", return_value=None) as busy:
+            self.assertTrue(w._ensure_camera())
+        busy.assert_called_once_with("cam0", self_holds=True)
 
 
 if __name__ == "__main__":

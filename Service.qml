@@ -45,6 +45,10 @@ Item {
   property bool depsMissing: false
   property var missingPackages: []
   property string workerStatus: "starting"   // starting | running | paused | camera_busy | error
+  // The worker reports black frames (closed privacy shutter / kill switch).
+  property bool cameraBlocked: false
+  property real distanceCm: 0                 // live eye-to-camera estimate, 0 = unknown
+  property var cameraTiltDeg: null            // lid tilt since the active baseline; null = unknown
   property string workerDetail: ""
   property string activeDevice: ""
   property var availableCameras: []
@@ -86,6 +90,15 @@ Item {
   // Calibration & live preview bridge
   property bool calibrationOpen: false
   property bool calibrationRunning: false
+  // A start_calibration was sent and its outcome is still expected. Worker
+  // calibration messages are ignored otherwise: after a cancel (which the
+  // worker doesn't confirm) a late start/progress/result must not revive or
+  // commit the abandoned capture.
+  property bool _calibrationRequested: false
+  property int _calibrationId: 0      // id of the requested capture (echoed by the worker)
+  function isCurrentCapture(captureId) {
+    return _calibrationRequested && Number(captureId) === _calibrationId
+  }
   property string calibrationMode: "seated"
   property real calibrationRemainingSec: 0
   property int calibrationSamples: 0
@@ -126,6 +139,13 @@ Item {
   // (brief gaps keep it; 8 s observed back in place drops it via the model).
   property double _lastShiftedFrameMs: 0
   property bool _latestFrameShifted: false
+  // Why a drift prompt is queued; each reason is checked (and expires)
+  // against its own evidence. A lid tilt isn't dropped by "back in place":
+  // the tilt-corrected features look in place while the lid stays tilted.
+  property bool _shiftPromptPending: false
+  property bool _tiltPromptPending: false
+  property bool _latestFrameTilted: false
+  property double _lastTiltedFrameMs: 0
   readonly property int driftPromptExpiryMs: 15000
   signal calibrationRequested(string mode)
 
@@ -175,6 +195,7 @@ Item {
   readonly property bool overlaySuppressed: shouldPauseCamera
     || workerStatus === "camera_busy"
     || workerStatus === "error"
+    || cameraBlocked
     || calibrationOpen
     || (settings.suppressFullscreen && isFullscreen)
     || (settings.suppressRecording && isRecording)
@@ -190,6 +211,7 @@ Item {
     if (!contextHealthy) return "contextUnknown"
     if (workerStatus === "camera_busy") return "cameraBusy"
     if (workerStatus === "error") return "error"
+    if (cameraBlocked) return "cameraBlocked"
     if (!hasActiveBaseline) return "uncalibrated"
     return postureStage
   }
@@ -262,7 +284,14 @@ Item {
 
   // ------------------------------------------------------- user actions
 
+  // An explicit pause or snooze also ends a guided calibration: its live
+  // preview keeps the camera on regardless of the pause.
+  function endCalibrationForPause() {
+    if (calibrationOpen) closeCalibration()
+  }
+
   function setPaused(paused) {
+    if (paused) endCalibrationForPause()
     manualPaused = !!paused
     if (!manualPaused) snoozeUntilMs = 0
     if (manualPaused) {
@@ -278,6 +307,7 @@ Item {
       manualPaused = false
       snoozeUntilMs = 0
     } else {
+      endCalibrationForPause()
       manualPaused = true
     }
     sendWorkerConfig()
@@ -286,8 +316,10 @@ Item {
 
   function snoozeMinutes(minutes) {
     var mins = Math.max(1, Number(minutes) || 15)
-    manualPaused = false
+    endCalibrationForPause()
+    // Deadline first: clearing the pause first would briefly unpause the camera.
     snoozeUntilMs = Date.now() + mins * 60 * 1000
+    manualPaused = false
     _state.postureStage = "good"
     _state.badDurationSec = 0
     sendWorkerConfig()
@@ -295,10 +327,11 @@ Item {
   }
 
   function snoozeUntilTomorrow() {
+    endCalibrationForPause()
     var d = new Date()
     d.setHours(24, 0, 0, 0)
-    manualPaused = false
     snoozeUntilMs = d.getTime()
+    manualPaused = false
     _state.postureStage = "good"
     _state.badDurationSec = 0
     sendWorkerConfig()
@@ -329,7 +362,14 @@ Item {
   }
 
   function openCalibration(modeName) {
+    // Switching modes mid-capture would file the running capture under the
+    // new mode; keep the current session.
+    if (calibrationRunning) return
+    // Already open with a capture awaiting review: keep it for Keep / Retake.
+    if (calibrationOpen && pendingBaseline) return
     calibrationMode = modeName === "standing" ? "standing" : "seated"
+    pendingBaseline = null          // a new session drops an unreviewed capture
+    pendingBaselineWarnings = []
     calibrationNotice = ""
     calibrationNoticeError = false
     _framingGoodSinceMs = 0
@@ -355,6 +395,7 @@ Item {
     if (calibrationRunning) {
       sendWorkerCommand({ cmd: "cancel_calibration" })
     }
+    _calibrationRequested = false
     calibrationRunning = false
     calibrationOpen = false
     previewFrameUrl = ""
@@ -389,6 +430,11 @@ Item {
   function baselineWarningText(w) {
     var code = String(w && w.code || "")
     var v = Number(w && w.value)
+    // Distances follow the chosen unit, like the live screen-distance meter.
+    if (code === "tooCloseCm" && settings.distanceUnit === "ft") {
+      code = "tooCloseIn"
+      v = Math.round(v / 2.54)
+    }
     var key = "baseline.warn." + code
     var txt = strings.t(key)
     if (txt === key || txt === "") return ""
@@ -448,8 +494,11 @@ Item {
     return ""
   }
 
+  // A rejection means no new capture started. One already running keeps its
+  // state and its progress card (clearing calibrationRunning here would let
+  // a second capture start over it).
   function rejectCalibration(reason) {
-    calibrationRunning = false
+    if (calibrationRunning) return
     calibrationNoticeError = true
     calibrationNotice = reason
     if (wakeOverlay.opened) wakeOverlay.showResult(false, reason)
@@ -467,7 +516,9 @@ Item {
     calibrationSamples = 0
     calibrationNotice = ""
     calibrationNoticeError = false
-    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 3.0, preview: true })
+    _calibrationRequested = true
+    _calibrationId++
+    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 3.0, preview: true, captureId: _calibrationId })
   }
 
   // Headless capture has no preview override, so a pause that quick
@@ -476,6 +527,8 @@ Item {
   function quickCalibrateBlockedReason() {
     var blocked = calibrationBlockedReason()
     if (blocked !== "") return blocked
+    // A headless capture would replace the guided session's preview capture.
+    if (calibrationOpen) return "Finish or cancel the open calibration first"
     if (!settings.enabled || depsMissing || isUserIdle) return "Monitoring is paused — resume it first"
     return ""
   }
@@ -496,7 +549,9 @@ Item {
     calibrationSamples = 0
     calibrationNotice = ""
     calibrationNoticeError = false
-    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 2.0, preview: false })
+    _calibrationRequested = true
+    _calibrationId++
+    sendWorkerCommand({ cmd: "start_calibration", mode: m, durationSec: 2.0, preview: false, captureId: _calibrationId })
     return ""
   }
 
@@ -527,20 +582,29 @@ Item {
   function maybeShowWakePrompt() {
     // A queued drift prompt expires once the shift hasn't been seen for a
     // while (user left, camera paused, setup back in place).
-    if (pendingDriftPrompt && Date.now() - _lastShiftedFrameMs >= driftPromptExpiryMs) pendingDriftPrompt = false
+    var nowMs = Date.now()
+    if (_shiftPromptPending && nowMs - _lastShiftedFrameMs >= driftPromptExpiryMs) _shiftPromptPending = false
+    if (_tiltPromptPending && nowMs - _lastTiltedFrameMs >= driftPromptExpiryMs) _tiltPromptPending = false
+    if (pendingDriftPrompt && !_shiftPromptPending && !_tiltPromptPending) pendingDriftPrompt = false
     if (!pendingWakePrompt && !pendingDriftPrompt) return
     if (!settings.recalibrateOnWake) {
       pendingWakePrompt = false
       pendingDriftPrompt = false
+      _tiltPromptPending = false
+      _shiftPromptPending = false
       return
     }
     if (!hasActiveBaseline || shouldPauseCamera || overlaySuppressed || calibrationOpen || wakeOverlay.opened) return
-    if (!userPresent || _lastFrameLookingAway || postureStage === "elsewhere" || workerStatus !== "running") return
+    if (!userPresent || _lastFrameLookingAway || postureStage === "elsewhere" || postureStage === "outOfFrame" || workerStatus !== "running") return
     var why = pendingWakePrompt ? "wake" : "drift"
-    // A drift prompt needs the setup to still look moved right now.
-    if (why === "drift" && (!_latestFrameShifted || Date.now() - _lastShiftedFrameMs > 2000)) return
+    // A drift prompt needs one of its reasons to still be visible right now.
+    var shiftNow = _shiftPromptPending && _latestFrameShifted && nowMs - _lastShiftedFrameMs <= 2000
+    var tiltNow = _tiltPromptPending && _latestFrameTilted && nowMs - _lastTiltedFrameMs <= 2000
+    if (why === "drift" && !shiftNow && !tiltNow) return
     pendingWakePrompt = false
     pendingDriftPrompt = false
+    _tiltPromptPending = false
+    _shiftPromptPending = false
     if (why === "drift") Model.markDriftPromptShown(_state, Date.now())
     wakeOverlay.showPrompt(why)
   }
@@ -568,7 +632,11 @@ Item {
     workerReady = false
     framingOk = false
     workerStableTimer.stop()
+    cameraBlocked = false
+    distanceCm = 0
+    cameraTiltDeg = null
     // Any in-flight capture died with the worker (crash or requested restart).
+    _calibrationRequested = false
     if (calibrationRunning) {
       calibrationRunning = false
       calibrationNoticeError = true
@@ -648,16 +716,26 @@ Item {
   function handleLockLine(rawLine) {
     // Any other record, including a blank one, poisons the run.
     var parts = String(rawLine || "").trim().split(/\s+/)
-    if (parts[0] === "LOCK" && parts[1] === "1") {
-      // Locked: revoking is always safe, so apply it at once.
-      isLocked = true
-    }
     // Strict format: "LOCK 0|1 <epoch ms>" and nothing else on stdout.
     var wellFormed = parts.length === 3 && parts[0] === "LOCK"
       && (parts[1] === "0" || parts[1] === "1") && /^[0-9]{10,16}$/.test(parts[2])
     if (_pendingLock === null && !_lockProbePoisoned && wellFormed) {
       var observedMs = Number(parts[2])
       _pendingLock = { locked: parts[1] === "1", observedMs: observedMs }
+      // A valid, fresh "locked" result is applied at once (revoking is always
+      // safe). A malformed or stale one only fails the run closed below and
+      // at exit, so it can't mark the user away on a bad reading.
+      var ageMs = Date.now() - observedMs
+      if (_pendingLock.locked) {
+        if (ageMs >= -1000 && ageMs <= contextMaxResultAgeMs) {
+          isLocked = true
+        } else {
+          // Stale "locked": revoke now, but as unknown rather than away.
+          _pendingLock = null
+          _lockProbePoisoned = true
+          markContextProbeFailed()
+        }
+      }
     } else {
       _pendingLock = null
       _lockProbePoisoned = true
@@ -764,6 +842,7 @@ Item {
     sendWorkerCommand({
       cmd: "configure",
       cameraDevice: settings.cameraDevice,
+      cameraFovDeg: settings.cameraFovDeg,
       sensitivity: settings.sensitivity,
       mode: _state.mode,
       autoStandDetect: settings.autoStandDetect,
@@ -811,7 +890,14 @@ Item {
 
     if (type === "status") {
       workerStatus = String(msg.status || "running")
-      if (workerStatus !== "running") framingOk = false
+      cameraBlocked = false
+      if (workerStatus !== "running") {
+        // No frames will replace the last readings: don't show them as live.
+        framingOk = false
+        distanceCm = 0
+        cameraTiltDeg = null
+        liveMeters = ({})
+      }
       workerDetail = Model.sanitizeText(msg.detail || "", 120)
       if (workerStatus === "error" && workerDetail !== "") _workerLastError = workerDetail
       else if (workerStatus === "running") _workerLastError = ""
@@ -825,12 +911,15 @@ Item {
     }
 
     if (type === "calibration_started") {
+      if (!isCurrentCapture(msg.captureId)) return
       calibrationRunning = true
       calibrationMode = String(msg.mode || calibrationMode)
       return
     }
 
     if (type === "calibration_saved") {
+      if (!isCurrentCapture(msg.captureId)) return
+      _calibrationRequested = false
       calibrationRunning = false
       var savedMode = String(msg.mode || "seated")
       if (msg.baseline && typeof msg.baseline === "object") {
@@ -845,6 +934,8 @@ Item {
     }
 
     if (type === "calibration_failed") {
+      if (!isCurrentCapture(msg.captureId)) return
+      _calibrationRequested = false
       calibrationRunning = false
       calibrationNoticeError = true
       calibrationNotice = Model.sanitizeText(msg.reason || "Calibration failed", 140)
@@ -872,9 +963,51 @@ Item {
         return
       }
       _workerLastError = ""          // a good frame means any earlier error recovered
+      var wasBlocked = cameraBlocked
+      cameraBlocked = msg.cameraBlocked === true
+      if (cameraBlocked) {
+        // Nothing to evaluate: no posture, presence, drift or meters.
+        framingOk = false
+        previewFrameUrl = ""
+        _framingGoodSinceMs = 0
+        _lastFrameLookingAway = false
+        _latestFrameShifted = false
+        _latestFrameTilted = false
+        liveMeters = ({})
+        distanceCm = 0
+        cameraTiltDeg = null
+        _lastFrameMs = now
+        // Only on entry: later reports mustn't erase idle/lock away time
+        // the ergonomics tick keeps measuring meanwhile.
+        if (!wasBlocked) Model.markCameraBlocked(_state)
+        framingStaleTimer.restart()
+        syncSnapshot()
+        return
+      }
+      var tiltDeg = Number(msg.cameraTiltDeg)
+      cameraTiltDeg = msg.cameraTiltDeg !== undefined && isFinite(tiltDeg) ? tiltDeg : null
+      var d = Number(msg.distanceCm)
+      distanceCm = isFinite(d) && d > 0 && !msg.lookingAway ? d : 0
+      liveStaleTimer.restart()
       framingOk = !!msg.framingOk
-      _lastFrameLookingAway = msg.lookingAway === true
+      // Facing elsewhere or shoulders out of view: seen, but no verdict.
+      _lastFrameLookingAway = msg.lookingAway === true || msg.outOfFrame === true
+      // Queued prompt reasons whose evidence went stale (e.g. across a suspend)
+      // expire before this frame can refresh their timestamps.
+      if (_shiftPromptPending && now - _lastShiftedFrameMs >= driftPromptExpiryMs) _shiftPromptPending = false
+      if (_tiltPromptPending && now - _lastTiltedFrameMs >= driftPromptExpiryMs) _tiltPromptPending = false
+      if (pendingDriftPrompt && !_shiftPromptPending && !_tiltPromptPending) pendingDriftPrompt = false
       _latestFrameShifted = msg.setupShifted === true
+      // A large lid tilt is tracked separately: a queued prompt is re-checked
+      // against the evidence that queued it.
+      _latestFrameTilted = msg.cameraTilted === true
+      if (_latestFrameTilted) _lastTiltedFrameMs = now
+      // A confirmed level lid (not just a missing measurement) drops a queued
+      // tilt prompt; a later tilt has to earn its own hold.
+      if (msg.cameraTilted === false && _tiltPromptPending) {
+        _tiltPromptPending = false
+        pendingDriftPrompt = _shiftPromptPending
+      }
       if (_latestFrameShifted) _lastShiftedFrameMs = now
       // No evaluation while facing elsewhere: don't keep showing old readings.
       if (_lastFrameLookingAway) liveMeters = ({})
@@ -884,7 +1017,7 @@ Item {
       }
       // The frame that finishes a capture still carries "calibrating" and can
       // arrive after calibration_saved; only a live countdown means running.
-      if (msg.calibrating && Number(msg.calibrating.remainingSec) > 0) {
+      if (msg.calibrating && isCurrentCapture(msg.calibrating.captureId) && Number(msg.calibrating.remainingSec) > 0) {
         calibrationRunning = true
         calibrationRemainingSec = Number(msg.calibrating.remainingSec) || 0
         calibrationSamples = Number(msg.calibrating.samples) || 0
@@ -910,11 +1043,17 @@ Item {
             sendWorkerConfig()
           }
         }
+        if (Model.trackCameraTilt(_state, msg, now)) {
+          pendingDriftPrompt = true
+          _tiltPromptPending = true
+        }
         if (Model.trackSetupDrift(_state, msg, now)) {
           pendingDriftPrompt = true
-        } else if (pendingDriftPrompt && Model.setupBackInPlace(_state, now)) {
+          _shiftPromptPending = true
+        } else if (_shiftPromptPending && Model.setupBackInPlace(_state, now)) {
           // Moved back before the prompt could be shown: nothing to recalibrate.
-          pendingDriftPrompt = false
+          _shiftPromptPending = false
+          pendingDriftPrompt = _tiltPromptPending
         }
       }
       syncSnapshot()
@@ -925,12 +1064,16 @@ Item {
   onBaselinesChanged: {
     Model.resetSetupDrift(_state)
     pendingDriftPrompt = false
+    _tiltPromptPending = false
+    _shiftPromptPending = false
   }
   // Drift evidence and a queued drift prompt belong to the active baseline;
   // any mode change (manual, automatic or after a capture) starts over.
   onPostureModeChanged: {
     Model.resetSetupDrift(_state)
     pendingDriftPrompt = false
+    _tiltPromptPending = false
+    _shiftPromptPending = false
   }
 
   onCaptureAllowedChanged: sendWorkerConfig()
@@ -955,7 +1098,16 @@ Item {
     refreshGlow()
   }
 
-  onOverlaySuppressedChanged: refreshGlow()
+  onOverlaySuppressedChanged: {
+    refreshGlow()
+    // A reminder must not stay on top of a presentation, a recording or a pause.
+    if (overlaySuppressed) {
+      breakPill.dismiss()
+      // An unanswered recalibrate prompt goes too (a capture in progress
+      // keeps its card so its result is still shown).
+      if (wakeOverlay.opened && wakeOverlay.stage === "prompt") wakeOverlay.dismiss()
+    }
+  }
 
   Process {
     id: workerProcess
@@ -978,6 +1130,20 @@ Item {
     interval: 1000
     repeat: false
     onTriggered: root.framingOk = false
+  }
+
+  // Frames stopped without a status change (stall): the last distance
+  // reading is no longer live. (A shutter diagnosis stays until a fresh
+  // frame or a status change replaces it, holding the ergonomics clock.)
+  Timer {
+    id: liveStaleTimer
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      root.distanceCm = 0
+      root.cameraTiltDeg = null
+      root.liveMeters = ({})
+    }
   }
 
   function startAutoCooldown(ms) {
@@ -1038,7 +1204,9 @@ Item {
         root.snoozeUntilMs = 0
         root.sendWorkerConfig()
       }
-      var active = !root.shouldPauseCamera && root.workerStatus === "running"
+      // A closed shutter holds the sitting streak: presence is unknown.
+      var active = !root.shouldPauseCamera && root.workerStatus === "running" && !root.cameraBlocked
+       
       var userAway = root.isLocked || root.isUserIdle
       var events = Model.tickErgonomics(root._state, root.settings, active, now, userAway)
       for (var i = 0; i < events.length; i++) {
@@ -1183,7 +1351,7 @@ Item {
         if (str.indexOf("B:") === 0) {
           try {
             var parsedB = JSON.parse(str.slice(2))
-            if (parsedB && typeof parsedB === "object") root.baselines = parsedB
+            if (parsedB && typeof parsedB === "object") root.baselines = Model.validBaselines(parsedB)
           } catch (e) {}
         } else if (str.indexOf("S:") === 0) {
           try {
@@ -1337,9 +1505,10 @@ Item {
 
     function calibrate(modeName: string): string {
       var m = modeName === "standing" ? "standing" : "seated"
+      if (root.calibrationRunning) return "rejected:A calibration is already in progress"
       root.openCalibration(m)
-      root.calibrationRequested(m)
-      return "calibrating:" + m
+      root.calibrationRequested(root.calibrationMode)
+      return "calibrating:" + root.calibrationMode   // a pending review keeps its own mode
     }
 
     function markBreak(): string {
@@ -1369,6 +1538,7 @@ Item {
     }
 
     function testWakePrompt(): string {
+      if (root.calibrationRunning) return "rejected:a calibration is in progress"
       wakeOverlay.showPrompt()
       return "ok"
     }
@@ -1403,6 +1573,9 @@ Item {
         context: {
           workerStatus: root.workerStatus,
           workerDetail: root.workerDetail,
+          cameraBlocked: root.cameraBlocked,
+          distanceCm: root.distanceCm,
+          cameraTiltDeg: root.cameraTiltDeg,
           device: root.activeDevice,
           locked: root.isLocked,
           idle: root.isUserIdle,

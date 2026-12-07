@@ -13,6 +13,7 @@ function defaultSettings() {
     edgeOpacity: 0.52,
     edgeThickness: 56,
     distanceUnit: "m",
+    cameraFovDeg: 70,
     soundCues: true,
     recalibrateOnWake: true,
     showBarTimer: true,
@@ -44,6 +45,7 @@ function mergeSettings(raw) {
   base.edgeOpacity = Math.max(0.10, Math.min(0.85, Number(base.edgeOpacity) || 0.52))
   base.edgeThickness = Math.max(20, Math.min(120, Math.round(Number(base.edgeThickness) || 56)))
   base.distanceUnit = String(base.distanceUnit) === "ft" ? "ft" : "m"
+  base.cameraFovDeg = Math.max(40, Math.min(120, Math.round(Number(base.cameraFovDeg) || 70)))
   base.soundCues = base.soundCues !== false
   base.recalibrateOnWake = base.recalibrateOnWake !== false
   base.sittingLimitMinutes = Math.max(15, Math.min(120, Math.round(Number(base.sittingLimitMinutes) || 45)))
@@ -89,9 +91,22 @@ function pruneStats(statsStore, nowMs) {
   var cutoffKey = dateKeyFor(cutoffMs)
   var pruned = { days: {} }
   for (var k in statsStore.days) {
-    if (k >= cutoffKey && statsStore.days[k]) pruned.days[k] = statsStore.days[k]
+    if (k >= cutoffKey && statsStore.days[k] && typeof statsStore.days[k] === "object") {
+      pruned.days[k] = normalizeDay(statsStore.days[k])
+    }
   }
   return pruned
+}
+
+// Every counter present and a finite, non-negative number (a hand-edited or
+// partial stats file must not turn later increments into NaN).
+function normalizeDay(day) {
+  var out = emptyDay()
+  for (var key in out) {
+    var v = day[key]
+    if (typeof v === "number" && isFinite(v) && v >= 0) out[key] = v
+  }
+  return out
 }
 
 function goodPosturePercent(day) {
@@ -126,7 +141,7 @@ function last7Days(statsStore, nowMs) {
 
 function createState() {
   return {
-    postureStage: "good",        // good | grace | amber | red | away | elsewhere | uncalibrated
+    postureStage: "good",        // good | grace | amber | red | away | elsewhere | outOfFrame | uncalibrated
     elsewhereSec: 0,
     primaryIssue: "none",
     issues: [],
@@ -197,7 +212,9 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
   // At the desk but facing another screen (half a face in view): still
   // sitting, so no break is credited, but posture can't be judged. A short
   // glance keeps the current stage; a sustained one shows "elsewhere".
-  if (frame.lookingAway) {
+  // Shoulders cut off by the frame's bottom edge: same handling, its own
+  // stage so the user is told how to fix the view.
+  if (frame.lookingAway || frame.outOfFrame) {
     state.elsewhereSec = (Number(state.elsewhereSec) || 0) + dt
     // No sit/stand evidence while facing elsewhere: drop any pending switch.
     state.modeSwitchCandidate = ""
@@ -214,7 +231,7 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
     if (state.elsewhereSec >= ELSEWHERE_AFTER_SEC) {
       state.goodRecoverySec = 0
       state.badDurationSec = 0
-      state.postureStage = "elsewhere"
+      state.postureStage = frame.outOfFrame ? "outOfFrame" : "elsewhere"
       state.primaryIssue = "none"
       state.issues = []
       state.severity = 0
@@ -222,7 +239,7 @@ function applyFrame(state, frame, settings, dtSec, nowMs) {
     }
     return events
   }
-  if (state.postureStage === "elsewhere") state.postureStage = "good"
+  if (state.postureStage === "elsewhere" || state.postureStage === "outOfFrame") state.postureStage = "good"
   state.elsewhereSec = 0
 
   // Auto sit-stand baseline detection with 6s hold hysteresis
@@ -541,6 +558,9 @@ function resetSetupDrift(state) {
   state.driftPrevShifted = false
   state.driftInPlaceSinceMs = 0
   state.driftLastFrameMs = 0
+  // A lid-tilt hold also belongs to the active baseline.
+  state.tiltSinceMs = 0
+  state.tiltLastFrameMs = 0
 }
 
 // True once the setup has been observed back in place long enough to drop a
@@ -558,7 +578,7 @@ function trackSetupDrift(state, frame, nowMs) {
   // is kept, but no time is credited across the glance (only intervals
   // between two consecutive shifted frames count), and it isn't time back in
   // place.
-  if (frame && frame.present && frame.lookingAway) {
+  if (frame && frame.present && (frame.lookingAway || frame.outOfFrame)) {
     if (state.driftLastFrameMs && nowMs - state.driftLastFrameMs >= DRIFT_ABSENT_RESET_MS) resetSetupDrift(state)
     state.driftLastFrameMs = nowMs
     state.driftPrevShifted = false
@@ -593,6 +613,27 @@ function trackSetupDrift(state, frame, nowMs) {
   return true
 }
 
+// Laptop lid tilted beyond what the worker corrects (frame.cameraTilted):
+// offer a recalibration after TILT_HOLD_MS of tilted frames, without the
+// minute-long wait drift needs (the background measurement is direct).
+// Shares the drift prompt's cooldown.
+var TILT_HOLD_MS = 5000
+var TILT_GAP_MS = 3000
+
+function trackCameraTilt(state, frame, nowMs) {
+  var last = Number(state.tiltLastFrameMs) || 0
+  state.tiltLastFrameMs = nowMs
+  if (!frame || frame.cameraTilted !== true || (last && nowMs - last > TILT_GAP_MS)) {
+    state.tiltSinceMs = frame && frame.cameraTilted === true ? nowMs : 0
+    return false
+  }
+  if (!state.tiltSinceMs) state.tiltSinceMs = nowMs
+  if (nowMs - state.tiltSinceMs < TILT_HOLD_MS) return false
+  if ((state.driftCooldownUntilMs || 0) > nowMs) return false
+  state.tiltSinceMs = 0
+  return true
+}
+
 // The cooldown starts when the user actually sees a drift prompt, so a
 // queued prompt that was dropped unseen doesn't silence the next one.
 function markDriftPromptShown(state, nowMs) {
@@ -600,6 +641,69 @@ function markDriftPromptShown(state, nowMs) {
 }
 
 // Sanitize dynamic strings before passing to shared tooltips/notifications.
+// Fields the worker's evaluate_posture() needs (worker/metrics.py
+// REQUIRED_BASELINE_KEYS); the optional ones must be numbers when present.
+var BASELINE_REQUIRED_KEYS = ["shoulderWidth", "headToShoulderRatio", "neckLengthNorm", "noseY", "shoulderMidY"]
+var BASELINE_OPTIONAL_KEYS = ["eyeRollDeg", "shoulderTiltDeg"]
+
+// Only the posture modes whose stored baseline is usable. The worker drops
+// the others, so the host must not report them as calibrated either.
+// A closed privacy shutter: the camera runs but sees nothing, so presence is
+// unknown. Neither sitting nor away time is credited (the ergonomics tick is
+// held while blocked), and away time measured before the shutter closed
+// doesn't carry over into a break afterwards.
+function markCameraBlocked(state) {
+  // Presence is unknown, not observed: status consumers read cameraBlocked.
+  state.present = false
+  // A lid-tilt hold doesn't survive a shutter closure either.
+  state.tiltSinceMs = 0
+  state.tiltLastFrameMs = 0
+  // No observation: an earlier alert must not resume when it reopens.
+  state.postureStage = "good"
+  state.primaryIssue = "none"
+  state.issues = []
+  state.severity = 0
+  state.countedRedThisEpisode = false
+  // Covered time is unobserved for setup drift too (neither shifted nor
+  // back in place).
+  state.driftPrevShifted = false
+  state.driftInPlaceSinceMs = 0
+  state.absentSinceMs = 0
+  state.awayDurationSec = 0
+  state.badDurationSec = 0
+  state.goodRecoverySec = 0
+  state.elsewhereSec = 0
+  state.modeSwitchCandidate = ""
+  state.modeSwitchHoldSec = 0
+  state.prevMeterTilt = null
+  state.prevMeterTurtle = null
+  state.prevMeterSlouch = null
+  state.stretchMotionFrames = 0
+  state.motionEnergy = 0
+}
+
+function validBaselines(raw) {
+  var out = {}
+  if (!raw || typeof raw !== "object") return out
+  var modes = ["seated", "standing"]
+  for (var i = 0; i < modes.length; i++) {
+    var b = raw[modes[i]]
+    if (!b || typeof b !== "object" || Array.isArray(b)) continue
+    var ok = true
+    for (var j = 0; j < BASELINE_REQUIRED_KEYS.length && ok; j++) {
+      var v = b[BASELINE_REQUIRED_KEYS[j]]
+      ok = typeof v === "number" && isFinite(v)
+    }
+    for (var k = 0; k < BASELINE_OPTIONAL_KEYS.length && ok; k++) {
+      if (!(BASELINE_OPTIONAL_KEYS[k] in b)) continue
+      var o = b[BASELINE_OPTIONAL_KEYS[k]]
+      ok = typeof o === "number" && isFinite(o)
+    }
+    if (ok) out[modes[i]] = b
+  }
+  return out
+}
+
 function sanitizeText(raw, maxLen) {
   var s = String(raw === undefined || raw === null ? "" : raw)
   s = s.replace(/[<>]/g, "").replace(/[\x00-\x1f\x7f]/g, " ").trim()
@@ -622,10 +726,13 @@ if (typeof module !== "undefined" && module.exports) {
     markBreakTaken: markBreakTaken,
     startStretch: startStretch,
     computeGlowState: computeGlowState,
+    validBaselines: validBaselines,
     sanitizeText: sanitizeText,
     trackSetupDrift: trackSetupDrift,
     setupBackInPlace: setupBackInPlace,
     markDriftPromptShown: markDriftPromptShown,
-    resetSetupDrift: resetSetupDrift
+    resetSetupDrift: resetSetupDrift,
+    markCameraBlocked: markCameraBlocked,
+    trackCameraTilt: trackCameraTilt
   }
 }

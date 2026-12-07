@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import queue
 import sys
@@ -24,10 +25,24 @@ os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+TILT_CHECK_MIN_DY = 0.015  # background shifts below this aren't cross-checked against the user
+
+
+def tilt_followed(user_dy: Optional[float], background_dy: float) -> bool:
+    """A lid tilt moves the user in the image as much as the background; a
+    camera that moved with the user (a desk raised) shifts only the background."""
+    if abs(background_dy) < TILT_CHECK_MIN_DY:
+        return True
+    if user_dy is None or user_dy * background_dy <= 0:
+        return False
+    # Same direction and roughly the same size (a rotation moves everything
+    # alike); far more or far less user motion points to camera translation.
+    return 0.5 * abs(background_dy) <= abs(user_dy) <= 2.0 * abs(background_dy) + TILT_CHECK_MIN_DY
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
 import camera
+import tilt
 import metrics
 
 DEFAULT_MODEL_PATH = os.path.normpath(
@@ -35,8 +50,25 @@ DEFAULT_MODEL_PATH = os.path.normpath(
 )
 
 
+def _windows_tick_seconds() -> Optional[float]:
+    """GetTickCount64 (ms since boot, includes time spent asleep) in seconds."""
+    try:
+        import ctypes
+
+        fn = ctypes.windll.kernel32.GetTickCount64
+        fn.restype = ctypes.c_ulonglong
+        return fn() / 1000.0
+    except Exception:
+        return None
+
+
 def boottime() -> float:
     """Monotonic seconds that keep advancing while the system is suspended."""
+    if sys.platform == "win32":
+        ticks = _windows_tick_seconds()
+        if ticks is not None:
+            return ticks
+        return time.monotonic()
     try:
         return time.clock_gettime(time.CLOCK_BOOTTIME)
     except (AttributeError, OSError):
@@ -94,6 +126,10 @@ class _Emitter:
                 self._write_line(line)
             except BrokenPipeError:
                 os._exit(0)
+            except OSError as exc:
+                # Windows reports a closed pipe as EINVAL rather than EPIPE.
+                if sys.platform == "win32" and exc.errno == 22:
+                    os._exit(0)
             except Exception:
                 pass
             finally:
@@ -118,20 +154,116 @@ def emit(payload: Dict[str, Any]) -> None:
     _emitter.put(payload)
 
 
+# Package names to install, per platform: Arch packages on Linux, pip elsewhere.
+_DEP_PACKAGES = {
+    "cv2": ("python-opencv", "opencv-python-headless"),
+    "onnxruntime": ("python-onnxruntime-cpu", "onnxruntime"),
+    "numpy": ("python-numpy", "numpy"),
+}
+
+
+# First ONNX Runtime verified to honour ORT_DISABLE_TELEMETRY set before import.
+ORT_MIN_WINDOWS = (1, 32)
+
+
+def _installed_onnxruntime_version() -> Optional[str]:
+    """The version of the onnxruntime package Python would import, without
+    importing it: read from that package's own __init__.py (so a second wheel
+    providing the same package, e.g. onnxruntime-gpu, can't mislead it), or
+    from metadata in the frozen app only, whose single bundled runtime has no
+    source file (the spec checks it at build time)."""
+    import importlib.util
+    import re
+
+    try:
+        spec = importlib.util.find_spec("onnxruntime")
+    except (ImportError, ValueError):
+        return None
+    if spec is None:
+        return None
+    origin = getattr(spec, "origin", None)
+    if origin and os.path.isfile(origin) and origin.endswith(".py"):
+        def literal(path: str) -> Optional[str]:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    m = re.search(r"^__version__\s*=\s*[\"']([^\"']+)[\"']", f.read(), re.M)
+            except OSError:
+                return None
+            return m.group(1) if m else None
+
+        # The package replaces its __init__ literal with the build's version
+        # (capi/build_and_package_info.py) when that exists; any disagreement
+        # between the two is unverifiable, so fail closed.
+        initial = literal(origin)
+        build_info = os.path.join(os.path.dirname(origin), "capi", "build_and_package_info.py")
+        if os.path.exists(build_info):
+            built = literal(build_info)
+            return built if built and built == initial else None
+        return initial
+    if not getattr(sys, "frozen", False):
+        return None  # bytecode-only or zipped package from source: unverifiable
+    try:
+        # Frozen: the build verified this metadata belongs to the one bundled runtime.
+        from importlib import metadata
+
+        return metadata.version("onnxruntime")
+    except Exception:
+        return None
+
+
+def _onnxruntime_honours_env_opt_out() -> bool:
+    import re
+
+    version = _installed_onnxruntime_version()
+    if not version:
+        return False
+
+    m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?(.*)$", version.strip())
+    if not m:
+        return False
+    release = (int(m.group(1)), int(m.group(2)))
+    if release != ORT_MIN_WINDOWS:
+        return release > ORT_MIN_WINDOWS
+    # Exactly the floor: its pre-releases (1.32.0rc1, 1.32.dev1) sort below it.
+    prerelease = re.match(r"[.\-_]?(a|b|c|rc|alpha|beta|pre|preview|dev)", m.group(4).lower())
+    return not (prerelease and int(m.group(3) or 0) == 0)
+
+
+def import_onnxruntime() -> Any:
+    """Import ONNX Runtime with its telemetry off.
+
+    The official Windows wheels emit usage telemetry events by default
+    (ONNX Runtime's Privacy.md); nothing here may leave the machine. The
+    environment switch must be set before the first import, since native
+    initialization can already send an event; the API call covers older
+    builds that only have that.
+    """
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    if sys.platform == "win32" and not _onnxruntime_honours_env_opt_out():
+        # An older runtime could send its initialization event on import.
+        raise ImportError("onnxruntime >= %s required" % ".".join(map(str, ORT_MIN_WINDOWS)))
+    import onnxruntime as ort
+
+    disable = getattr(ort, "disable_telemetry_events", None)
+    if callable(disable):
+        disable()
+    elif sys.platform == "win32":
+        # Windows builds are the ones that send it: no switch, no runtime.
+        raise ImportError("onnxruntime without disable_telemetry_events")
+    return ort
+
+
 def check_dependencies() -> Tuple[bool, List[str]]:
     missing: List[str] = []
-    try:
-        import cv2  # noqa: F401
-    except Exception:
-        missing.append("python-opencv")
-    try:
-        import onnxruntime  # noqa: F401
-    except Exception:
-        missing.append("python-onnxruntime-cpu")
-    try:
-        import numpy  # noqa: F401
-    except Exception:
-        missing.append("python-numpy")
+    pick = 0 if sys.platform.startswith("linux") else 1
+    for module, names in _DEP_PACKAGES.items():
+        try:
+            if module == "onnxruntime":
+                import_onnxruntime()
+            else:
+                __import__(module)
+        except Exception:
+            missing.append(names[pick])
     return len(missing) == 0, missing
 
 
@@ -140,8 +272,8 @@ class PoseEngine:
 
     def __init__(self, model_path: str) -> None:
         import cv2
-        import onnxruntime as ort
 
+        ort = import_onnxruntime()  # before any session exists
         cv2.setNumThreads(1)
 
         opts = ort.SessionOptions()
@@ -285,6 +417,13 @@ def render_calibration_preview(
     return "data:image/jpeg;base64," + b64
 
 
+def _capture_id(value: Any) -> Optional[int]:
+    """A service-chosen capture id: a plain non-negative int, else None."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < 2**53:
+        return None
+    return value
+
+
 class PostureWorker:
     def __init__(self, model_path: str) -> None:
         self.model_path = model_path
@@ -321,12 +460,29 @@ class PostureWorker:
         self.sensitivity = "balanced"
         self.mode = "seated"
         self.auto_stand_detect = True
+        self.camera_fov_deg = metrics.DISTANCE["defaultHfovDeg"]
+        self.last_pad_info: Optional[Any] = None
+        self.dark_frames = 0
+        self.tilt = tilt.TiltTracker()
+        # Lid offset (tracker rows) at which each baseline of this session was
+        # captured; a baseline from before this session counts as offset 0.
+        self.baseline_tilt: Dict[str, float] = {}
+        # Warned captures awaiting keep/retake: (candidate baseline, its angle).
+        self.pending_tilt: Dict[str, Tuple[Dict[str, Any], float]] = {}
+        self.last_tilt_rows: Optional[float] = None
+        self.tilt_generation = 0
+        self.smoothed_ref: Optional[Dict[str, Any]] = None  # average in tilt-reference coordinates
         self.baselines: Dict[str, Dict[str, float]] = {}
 
         self.preview_enabled = False
         self.fast_capture = False
         self.calibrating_mode: Optional[str] = None
+        # The service's id for the capture in progress, echoed on every
+        # calibration message so late messages of a cancelled capture can't be
+        # taken for a newer one.
+        self.calibration_id: Optional[int] = None
         self.calibration_samples: List[Dict[str, Any]] = []
+        self.calibration_tilts: List[Tuple[int, Optional[float]]] = []
         self.calibration_deadline: float = 0.0
 
         self.smoothed: Optional[Dict[str, Any]] = None
@@ -369,6 +525,7 @@ class PostureWorker:
                 pass
             self.cap = None
         self.consecutive_read_failures = 0
+        self.dark_frames = 0
 
     def _emit_status(self, status: str, detail: str = "") -> None:
         key = f"{status}:{detail}"
@@ -393,6 +550,10 @@ class PostureWorker:
                 self.camera_device = new_dev
                 self._release_camera()
                 self.smoothed = None
+                self.smoothed_ref = None
+                self.tilt.reset()
+                self.baseline_tilt = {}
+                self.pending_tilt = {}
 
             if "sensitivity" in msg:
                 self.sensitivity = str(msg["sensitivity"])
@@ -400,10 +561,34 @@ class PostureWorker:
                 if msg["mode"] != self.mode:
                     self.mode = str(msg["mode"])
                     self.smoothed = None
+                    self.smoothed_ref = None
             if "autoStandDetect" in msg:
                 self.auto_stand_detect = bool(msg["autoStandDetect"])
+            if "cameraFovDeg" in msg:
+                try:
+                    fov = float(msg["cameraFovDeg"])
+                except (TypeError, ValueError):
+                    fov = float("nan")
+                if math.isfinite(fov):
+                    self.camera_fov_deg = min(metrics.DISTANCE["maxHfovDeg"], max(metrics.DISTANCE["minHfovDeg"], fov))
             if "baselines" in msg and isinstance(msg["baselines"], dict):
-                self.baselines = msg["baselines"]
+                # A damaged stored baseline would crash evaluation on every
+                # frame; such a mode is treated as uncalibrated instead.
+                new_bases = {
+                    m: b
+                    for m, b in msg["baselines"].items()
+                    if m in ("seated", "standing") and metrics.valid_baseline(b)
+                }
+                for m in ("seated", "standing"):
+                    if new_bases.get(m) != self.baselines.get(m):
+                        # A reviewed capture that was kept takes its capture
+                        # angle; any other change has no known angle.
+                        cand = self.pending_tilt.pop(m, None)
+                        if cand is not None and cand[0] == new_bases.get(m):
+                            self.baseline_tilt[m] = cand[1]
+                        else:
+                            self.baseline_tilt.pop(m, None)
+                self.baselines = new_bases
             first_config = not self.configured
             self.configured = True
             if "captureAllowed" in msg:
@@ -452,9 +637,11 @@ class PostureWorker:
             if not self.preview_enabled:
                 self.calibrating_mode = None
                 self.calibration_samples = []
+                self.calibration_tilts = []
             return
 
         if cmd == "start_calibration":
+            capture_id = _capture_id(msg.get("captureId"))
             target_mode = str(msg.get("mode", self.mode))
             if target_mode not in ("seated", "standing"):
                 target_mode = "seated"
@@ -465,6 +652,7 @@ class PostureWorker:
                     {
                         "type": "calibration_failed",
                         "mode": target_mode,
+                        "captureId": capture_id,
                         "reason": "Monitoring is paused",
                     }
                 )
@@ -474,12 +662,19 @@ class PostureWorker:
                     {
                         "type": "calibration_failed",
                         "mode": target_mode,
+                        "captureId": capture_id,
                         "reason": "Camera is paused (screen locked or context unavailable)",
                     }
                 )
                 return
             self.calibrating_mode = target_mode
+            self.calibration_id = capture_id
             self.calibration_samples = []
+            self.calibration_tilts = []
+            if not self.baseline_tilt and not self.pending_tilt:
+                # No stored angle depends on the old background reference
+                # (the laptop may be in another room now): start fresh.
+                self.tilt.reset()
             self.calibration_deadline = time.monotonic() + duration
             # Support headless quick-calibration (preview=False) as well as interactive preview
             if "preview" in msg:
@@ -487,12 +682,14 @@ class PostureWorker:
             else:
                 self.preview_enabled = True
             self.fast_capture = True
-            emit({"type": "calibration_started", "mode": target_mode, "durationSec": duration})
+            emit({"type": "calibration_started", "mode": target_mode, "captureId": capture_id, "durationSec": duration})
             return
 
         if cmd == "cancel_calibration":
             self.calibrating_mode = None
+            self.calibration_id = None
             self.calibration_samples = []
+            self.calibration_tilts = []
             self.fast_capture = False
             return
 
@@ -580,6 +777,13 @@ class PostureWorker:
         # too few -> calibration_failed (and the service may auto-retry).
         if feats and feats.get("framingOk") and remaining <= 2.2:
             self.calibration_samples.append(feats)
+            # The lid angle each accepted sample was taken at (with its
+            # reference generation, so angles from different references are
+            # never mixed).
+            # Only an angle confirmed on this very frame counts (a held estimate
+            # could predate a lid movement).
+            self.calibration_tilts.append(
+                (self.tilt.generation, self.tilt.raw_rows if self.tilt.matched_now else None))
 
     def _gate_lost(self) -> None:
         """Permission ended mid-iteration (lease expiry, lock, suspend).
@@ -593,12 +797,14 @@ class PostureWorker:
         self._emit_status("paused")
 
     def _abort_calibration(self, reason: str) -> None:
-        mode = self.calibrating_mode
+        mode, capture_id = self.calibrating_mode, self.calibration_id
         self.calibrating_mode = None
+        self.calibration_id = None
         self.calibration_samples = []
+        self.calibration_tilts = []
         self.fast_capture = False
         if mode:
-            emit({"type": "calibration_failed", "mode": mode, "reason": reason})
+            emit({"type": "calibration_failed", "mode": mode, "captureId": capture_id, "reason": reason})
 
     def capture_permitted(self) -> bool:
         """Single gate for opening/reading the camera.
@@ -637,7 +843,7 @@ class PostureWorker:
 
             # Watchdog covers the whole open + setup, until ownership moves to self.cap.
             def _open_and_setup():
-                c = cv2.VideoCapture(dev, cv2.CAP_V4L2)
+                c = camera.open_capture(dev)
                 if not c.isOpened():
                     c.release()
                     return None
@@ -666,7 +872,7 @@ class PostureWorker:
         now = time.monotonic()
         if now - self.last_busy_check >= 3.0:
             self.last_busy_check = now
-            holder = camera.other_process_using_device(dev)
+            holder = camera.other_process_using_device(dev, self_holds=True)
             if holder:
                 self._release_camera()
                 self._emit_status("camera_busy", holder)
@@ -675,9 +881,13 @@ class PostureWorker:
 
     def _finish_calibration(self) -> None:
         target_mode = self.calibrating_mode or "seated"
+        capture_id = self.calibration_id
         baseline = metrics.build_baseline(self.calibration_samples)
+        sample_tilts = list(self.calibration_tilts)
         self.calibrating_mode = None
+        self.calibration_id = None
         self.calibration_samples = []
+        self.calibration_tilts = []
         self.fast_capture = False
 
         if not baseline:
@@ -685,19 +895,52 @@ class PostureWorker:
                 {
                     "type": "calibration_failed",
                     "mode": target_mode,
+                    "captureId": capture_id,
                     "reason": "Not enough clear frames with face and shoulders visible",
                 }
             )
             return
 
-        warnings = metrics.assess_baseline(baseline, self.baselines.get(target_mode))
+        dist = (
+            metrics.estimate_distance_cm(baseline.get("eyeWidth"), self.last_pad_info, self.camera_fov_deg)
+            if metrics.frontal_for_distance(baseline) else None
+        )
+        if dist is not None:
+            baseline["distanceCm"] = dist
+        # Remember the lid angle this capture was taken at; it applies once the
+        # baseline is accepted (now, or after the service's keep/retake review).
+        capture_tilt = tilt.capture_offset(sample_tilts, self.tilt.generation)  # None: unknown
+        # Compare with the previous baseline at the same lid angle: a tilt in
+        # between isn't "head lower than before". (The stored baseline stays raw.)
+        previous = self.baselines.get(target_mode)
+        if previous and capture_tilt is not None and target_mode in self.baseline_tilt:
+            dy = tilt.rows_to_norm_dy(capture_tilt - self.baseline_tilt[target_mode], self.last_pad_info)
+            try:
+                user_dy = float(baseline["shoulderMidY"]) - float(previous["shoulderMidY"])
+            except (KeyError, TypeError, ValueError):
+                user_dy = None
+            # Only a shift the user followed is a lid tilt (see the live check).
+            if dy is not None and tilt_followed(user_dy, dy):
+                previous = metrics.untilt_features(previous, -dy)
+        warnings = metrics.assess_baseline(baseline, previous)
         if not warnings:
+            if capture_tilt is not None:
+                self.baseline_tilt[target_mode] = capture_tilt
+            else:
+                self.baseline_tilt.pop(target_mode, None)
+            self.pending_tilt.pop(target_mode, None)
             self.baselines[target_mode] = baseline
             self.mode = target_mode
             self.smoothed = None
+            self.smoothed_ref = None
+        elif capture_tilt is not None:
+            self.pending_tilt[target_mode] = (baseline, capture_tilt)
+        else:
+            self.pending_tilt.pop(target_mode, None)
         # A warned baseline stays inactive here: the service reviews it
         # (keep/retake) and, if kept, sends it back via configure.
-        emit({"type": "calibration_saved", "mode": target_mode, "baseline": baseline, "warnings": warnings})
+        emit({"type": "calibration_saved", "mode": target_mode, "captureId": capture_id, "baseline": baseline,
+              "warnings": warnings})
 
     def run(self) -> None:
         ok, missing = check_dependencies()
@@ -776,6 +1019,7 @@ class PostureWorker:
                 self._gate_lost()
                 continue
             if not ok_read or frame is None:
+                self.dark_frames = 0  # shutter confirmation needs one uninterrupted stream
                 self.consecutive_read_failures += 1
                 self._check_calibration_deadline()
                 if self.consecutive_read_failures >= 3:
@@ -787,6 +1031,29 @@ class PostureWorker:
                 continue
 
             self.consecutive_read_failures = 0
+
+            # A closed privacy shutter delivers black frames: report it instead
+            # of running inference and calling the user "away".
+            # The first dark frame is only unobserved (no frame is published, so
+            # it can't count as absence); a second in a row confirms the shutter.
+            self.dark_frames = self.dark_frames + 1 if metrics.frame_is_dark(frame) else 0
+            if self.dark_frames:
+                frame = None
+                self.smoothed = None
+                self.smoothed_ref = None
+                self._check_calibration_deadline("Camera shutter is closed — calibration aborted")
+                # Same gate as any other observation: the check above may have
+                # spanned a lease expiry, lock or suspend.
+                if not self.capture_permitted():
+                    self._gate_lost()
+                    continue
+                if self.dark_frames >= 2 and self.calibrating_mode:
+                    self._abort_calibration("Camera shutter is closed — open it and try again")
+                if self.dark_frames >= 2:
+                    emit({"type": "frame", "ts": captured_at, "present": False, "cameraBlocked": True,
+                          "framingOk": False, "mode": self.mode, "sentAt": time.time()})
+                time.sleep(0.90)
+                continue
 
             try:
                 kps, pad_info = self.engine.infer(frame)
@@ -803,29 +1070,89 @@ class PostureWorker:
                 self._gate_lost()
                 continue
 
+            self.last_pad_info = pad_info
+            # Camera pitch (laptop lid) change since the reference, from the
+            # background around the user.
+            # Background matching only runs while something can use it: a
+            # calibration in progress, or a baseline with a known lid angle.
+            # (A warned capture awaiting review keeps its angle until Keep or
+            # a new reference; matching only runs while the review is open.)
+            if self.calibrating_mode or self.baseline_tilt or (self.pending_tilt and self.preview_enabled):
+                tilt_rows = self.tilt.update(
+                    frame, tilt.person_x_range(kps, pad_info),
+                    # Monitoring keeps the calibrated reference through any
+                    # mismatch (offset unknown meanwhile); only a calibration
+                    # may take a new one.
+                    rekey_after=tilt.REKEY_CALIBRATING if self.calibrating_mode else None)
+            else:
+                self.tilt.skip()
+                tilt_rows = None
+            # The background search takes time too: re-check the gate before
+            # this frame is collected, committed or published.
+            if not self.capture_permitted():
+                self._gate_lost()
+                continue
+            if self.tilt.generation != self.tilt_generation:
+                # A new reference: angles measured against the old one no
+                # longer apply. A baseline's angle is only known when it was
+                # captured against the current reference (stored baselines
+                # from an earlier session get none until recalibrated, which
+                # the boot/wake prompt offers).
+                self.tilt_generation = self.tilt.generation
+                self.baseline_tilt = {}
+                self.pending_tilt = {}
+                self.smoothed_ref = None  # its coordinates belonged to the old reference
+            self.last_tilt_rows = tilt_rows
+
+            def tilt_since(mode: str) -> Optional[float]:
+                """Lid change since that mode's baseline, in tracker rows;
+                None when the baseline's angle isn't known in this reference."""
+                if tilt_rows is None or mode not in self.baseline_tilt:
+                    return None
+                return tilt_rows - self.baseline_tilt[mode]
+
+            active_rows = tilt_since(self.mode)
+            tilt_deg = (tilt.rows_to_degrees(active_rows, pad_info, self.camera_fov_deg)
+                        if active_rows is not None else None)
             feats = metrics.extract_features(kps)
+            # Shoulders at or below the picture's bottom edge are guessed by
+            # the model: no posture can be read from them (and a calibration
+            # mustn't learn them). With full features that's a plain geometric
+            # gate; without them (a cut-off shoulder too unsure for features),
+            # a clear face looking at this camera stands in for the user.
+            x_bounds = metrics.image_x_bounds(pad_info)
+            if self.auto_stand_detect:
+                refs = [b for b in self.baselines.values() if b] or [None]
+            else:
+                refs = [self.baselines.get(self.mode)]
+            bottom_clipped = (
+                metrics.shoulders_cropped(kps, pad_info, x_bounds=x_bounds, baselines=refs) if feats is None
+                else not metrics.shoulders_in_view(kps, pad_info)
+            )
+            if feats and bottom_clipped:
+                feats = dict(feats, framingOk=False)
             framing_ok = bool(feats and feats.get("framingOk"))
             # At the desk but facing another screen: no posture verdict, and
             # not "away" either. Calibration still sees the raw frame.
             # With sit/stand detection on, a pose that matches any calibrated
             # mode (e.g. standing while in seated mode) is not "elsewhere", so
             # detection can see it. Otherwise only the active baseline counts.
-            x_bounds = metrics.image_x_bounds(pad_info)
-            if self.auto_stand_detect:
-                refs = [b for b in self.baselines.values() if b] or [None]
-            else:
-                refs = [self.baselines.get(self.mode)]
+            # Full features get the usual attention check first, clipped or not.
             looking_away = not self.calibrating_mode and (
-                (feats is None and metrics.partially_visible(kps))
+                (feats is None and not bottom_clipped and metrics.partially_visible(kps))
                 or (feats is not None and all(
                     metrics.facing_elsewhere(feats, ref, x_bounds) for ref in refs
                 ))
             )
 
+            # Also during a capture: a cut-off frame is neither sampled nor
+            # smoothed or evaluated.
+            out_of_frame = bottom_clipped and not looking_away
+
             payload: Dict[str, Any] = {
                 "type": "frame",
                 "ts": captured_at,
-                "present": bool(feats) or looking_away,
+                "present": bool(feats) or looking_away or out_of_frame,
                 "framingOk": framing_ok,
                 "mode": self.mode,
             }
@@ -835,36 +1162,164 @@ class PostureWorker:
                 self._collect_calibration_sample(feats, remaining)
                 payload["calibrating"] = {
                     "mode": self.calibrating_mode,
+                    "captureId": self.calibration_id,
                     "remainingSec": round(remaining, 2),
                     "samples": len(self.calibration_samples),
                 }
                 if remaining <= 0.0:
                     self._finish_calibration()
+                    # Tilt above was measured against the previous baseline.
+                    tilt_deg = None
                     # Capture is over; don't let this frame re-mark it as running.
                     payload.pop("calibrating", None)
 
+            # The tilt is only published for a frame whose own pose check ran
+            # and agreed (the user followed the background shift).
+            tilt_consistent = True
+            tilt_verified = False
             if looking_away:
                 # Don't blend a turned-head view into the smoothed posture.
                 self.smoothed = None
+                self.smoothed_ref = None
                 payload["lookingAway"] = True
                 payload["calibrated"] = self.mode in self.baselines
+            elif out_of_frame:
+                # At the desk, head in view, shoulders cut off by the bottom
+                # edge (e.g. standing at a raised laptop): no verdict.
+                self.smoothed = None
+                self.smoothed_ref = None
+                payload["outOfFrame"] = True
+                payload["calibrated"] = self.mode in self.baselines
+                # Distance comes from the eyes, not the shoulders: still valid.
+                face = metrics.face_features(kps)
+                if metrics.frontal_for_distance(face):
+                    dist = metrics.estimate_distance_cm(face.get("eyeWidth"), pad_info, self.camera_fov_deg)
+                    if dist is not None:
+                        payload["distanceCm"] = dist
             elif feats:
+                # Raw average: used as-is for a baseline whose lid angle isn't
+                # known (and for distance).
                 self.smoothed = metrics.smooth_features(feats, self.smoothed, alpha=0.28)
-                if self.auto_stand_detect and not self.calibrating_mode:
-                    suggested = metrics.suggest_posture_mode(self.smoothed, self.baselines, self.mode)
-                    payload["suggestedMode"] = suggested
+                # A second average in the tilt tracker's reference frame: each
+                # observation is corrected by its own frame's confirmed lid
+                # offset (or one from the last few seconds) first, so after a
+                # lid move no old-angle positions are blended in. Without a
+                # recent confirmed offset it restarts.
+                frame_rows = self.tilt.frame_offset()
+                frame_dy = tilt.rows_to_norm_dy(frame_rows, pad_info) if frame_rows is not None else None
+                if frame_dy is None:
+                    self.smoothed_ref = None
+                else:
+                    self.smoothed_ref = metrics.smooth_features(
+                        metrics.untilt_features(feats, frame_dy), self.smoothed_ref, alpha=0.28)
+                # Compare with each baseline in its own capture coordinates.
+                level_by_mode = {}
+                in_ref_modes = set()
+                for m in ("seated", "standing"):
+                    back = (tilt.rows_to_norm_dy(self.baseline_tilt[m], pad_info)
+                            if m in self.baseline_tilt and self.smoothed_ref is not None else None)
+                    level_by_mode[m] = (metrics.untilt_features(self.smoothed_ref, -back)
+                                        if back is not None else self.smoothed)
+                    if back is not None:
+                        in_ref_modes.add(m)
+                # A lid tilt moves the user in the image as much as the
+                # background. If the background moved but the user didn't
+                # follow (e.g. a desk raised with the laptop on it: the camera
+                # translated, nearer things shift less), the shift isn't a lid
+                # tilt: don't correct with it or report it.
+                # Sit/stand selection keeps the common reference (when both
+                # capture angles are known); this check only decides the
+                # posture verdict and the reported tilt for the active mode.
+                mode_features = dict(level_by_mode)
+                mode_ref_modes = set(in_ref_modes)
+                # Checked per baseline: standing up while tilting the lid can
+                # cancel out against one baseline but not the other. Same-frame
+                # signals: the current shoulders against this frame's shift.
+                for m in list(in_ref_modes):
+                    base_m = self.baselines.get(m)
+                    since_dy = frame_dy - (tilt.rows_to_norm_dy(self.baseline_tilt[m], pad_info) or 0.0)
+                    try:
+                        user_dy = float(feats["shoulderMidY"]) - float(base_m["shoulderMidY"])
+                    except (KeyError, TypeError, ValueError):
+                        user_dy = None
+                    if not tilt_followed(user_dy, since_dy):
+                        level_by_mode[m] = self.smoothed
+                        in_ref_modes.discard(m)
+                        if m == self.mode:
+                            tilt_consistent = False
+                tilt_verified = self.mode in in_ref_modes
+                if not tilt_consistent:
+                    # The corrected average now holds a rejected shift: restart
+                    # it so it can't bias a later verified frame.
+                    self.smoothed_ref = None
                 active_base = self.baselines.get(self.mode)
+                level = level_by_mode.get(self.mode, self.smoothed)
+                if self.auto_stand_detect and not self.calibrating_mode:
+                    # The baselines' capture angles, when both are known: their
+                    # separation in a common lid reference.
+                    known = {}
+                    if "seated" in self.baseline_tilt and "standing" in self.baseline_tilt:
+                        for m, rows in self.baseline_tilt.items():
+                            dy = tilt.rows_to_norm_dy(rows, pad_info)
+                            if dy is not None:
+                                known[m] = dy
+                    if not tilt_consistent:
+                        # Background moved but the user didn't follow: lid tilt
+                        # and camera translation (or standing up while tilting)
+                        # can't be told apart here. Compare raw, as without tilt
+                        # tracking, rather than switch on an ambiguous correction.
+                        live = None
+                    else:
+                        live = mode_features
+                    if len(mode_ref_modes) == 2 and live is not None:
+                        suggested = metrics.suggest_posture_mode(level, self.baselines, self.mode,
+                                                                 features_by_mode=live,
+                                                                 baseline_shift_by_mode=known)
+                    else:
+                        # At least one mode is compared raw: switch only when
+                        # the baselines are distinct both as captured and in a
+                        # common reference (when known).
+                        feats_raw = self.smoothed if live is None else level
+                        suggested = metrics.suggest_posture_mode(feats_raw, self.baselines, self.mode,
+                                                                 features_by_mode=live)
+                        if known and suggested != self.mode:
+                            common = metrics.suggest_posture_mode(feats_raw, self.baselines, self.mode,
+                                                                  features_by_mode=live,
+                                                                  baseline_shift_by_mode=known)
+                            if common != suggested:
+                                suggested = self.mode
+                    payload["suggestedMode"] = suggested
+                dist = (
+                    metrics.estimate_distance_cm(self.smoothed.get("eyeWidth"), pad_info, self.camera_fov_deg)
+                    if metrics.frontal_for_distance(self.smoothed) else None
+                )
+                if dist is not None:
+                    payload["distanceCm"] = dist
                 if active_base:
                     payload["calibrated"] = True
                     payload["eval"] = metrics.evaluate_posture(
-                        self.smoothed, active_base, sensitivity=self.sensitivity
+                        level, active_base, sensitivity=self.sensitivity, distance_cm=dist
                     )
-                    payload["setupShifted"] = metrics.setup_shifted(self.smoothed, active_base)
+                    payload["setupShifted"] = metrics.setup_shifted(level, active_base)
                 else:
                     payload["calibrated"] = False
             else:
                 self.smoothed = None
+                self.smoothed_ref = None
                 payload["calibrated"] = self.mode in self.baselines
+
+            if tilt_deg is not None and tilt_verified:
+                payload["cameraTiltDeg"] = round(float(tilt_deg), 1)
+                # Only this frame's own confirmed match counts toward the prompt
+                # (the smoothed estimate lags a lid moved back).
+                raw_since = (self.tilt.raw_rows - self.baseline_tilt[self.mode]
+                             if self.tilt.matched_now and self.tilt.raw_rows is not None
+                             and self.mode in self.baseline_tilt else None)
+                raw_deg = (tilt.rows_to_degrees(raw_since, pad_info, self.camera_fov_deg)
+                           if raw_since is not None else None)
+                # true/false only for a confirmed measurement; absent = unknown.
+                if raw_deg is not None:
+                    payload["cameraTilted"] = bool(abs(raw_deg) >= metrics.TILT_PROMPT_DEG)
 
             if self.preview_enabled:
                 payload["preview"] = render_calibration_preview(frame, kps, pad_info, framing_ok)
@@ -883,7 +1338,59 @@ class PostureWorker:
         self._watchdog_stop = True
 
 
+def _windows_std_stream(handle_id: int, mode: str) -> Any:
+    """Text stream over an inherited Win32 std handle, or None.
+
+    A GUI-subsystem parent (pythonw.exe, the windowed frozen app) can start
+    Python without CRT-level stdio even though valid pipe handles were passed.
+    """
+    try:
+        import ctypes
+        import msvcrt
+
+        get_std = ctypes.windll.kernel32.GetStdHandle
+        get_std.restype = ctypes.c_void_p
+        handle = get_std(handle_id)
+        if not handle or handle == ctypes.c_void_p(-1).value:
+            return None
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY if mode == "r" else os.O_WRONLY)
+        return open(fd, mode, encoding="utf-8", newline="\n" if mode == "w" else None, buffering=1 if mode == "w" else -1)
+    except Exception:
+        return None
+
+
+def _configure_stdio() -> None:
+    """NDJSON must be UTF-8 with bare \n line endings on every platform."""
+    if sys.platform != "win32":
+        return
+    if sys.stdin is None:
+        sys.stdin = _windows_std_stream(-10, "r")  # STD_INPUT_HANDLE
+    if sys.stdout is None:
+        sys.stdout = _windows_std_stream(-11, "w")  # STD_OUTPUT_HANDLE
+    if sys.stderr is None:
+        sys.stderr = _windows_std_stream(-12, "w")  # STD_ERROR_HANDLE: tracebacks to the log
+    for stream, kw in ((sys.stdout, {"newline": "\n"}), (sys.stdin, {})):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", **kw)
+        except (AttributeError, ValueError):
+            pass
+
+
+def _require_streams(*names: str) -> None:
+    """Exit non-zero if a required std stream is missing, so the host's
+    restart policy sees it instead of a worker idling unreachable."""
+    missing = [n for n in names if getattr(sys, n) is None]
+    if missing:
+        if sys.stderr is not None:
+            sys.stderr.write("posture_worker: %s unavailable\n" % "/".join(missing))
+        sys.exit(3)
+
+
 def main() -> None:
+    _configure_stdio()
+    _require_streams("stdout")
     if "--check-deps" in sys.argv:
         ok, missing = check_dependencies()
         emit({"ok": ok, "missing": missing})
@@ -895,6 +1402,7 @@ def main() -> None:
         _emitter.drain(2.0)
         sys.exit(0)
 
+    _require_streams("stdin")
     model_path = DEFAULT_MODEL_PATH
     for i, arg in enumerate(sys.argv[1:], start=1):
         if arg == "--model" and i + 1 < len(sys.argv):

@@ -208,6 +208,29 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.ok(!safe.includes("<") && !safe.includes(">"));
 }
 
+// 7. Stored baselines: only usable modes count as calibrated
+{
+  const good = { shoulderWidth: 0.3, headToShoulderRatio: 0.5, neckLengthNorm: 0.4, noseY: 0.3, shoulderMidY: 0.5 };
+  assert.deepEqual(Model.validBaselines({ seated: { shoulderWidth: 1 }, standing: good, lying: good }), { standing: good });
+  assert.deepEqual(Model.validBaselines({ seated: { ...good, eyeRollDeg: null } }), {});
+  assert.deepEqual(Model.validBaselines({ seated: { ...good, noseY: "0.3" } }), {});
+  assert.deepEqual(Model.validBaselines(JSON.parse('{"seated": {"shoulderWidth": 0.3, "headToShoulderRatio": 0.5, "neckLengthNorm": 0.4, "noseY": 1e400, "shoulderMidY": 0.5}}')), {});
+  assert.deepEqual(Model.validBaselines({ seated: { ...good, shoulderTiltDeg: 2 } }), { seated: { ...good, shoulderTiltDeg: 2 } });
+  assert.deepEqual(Model.validBaselines(null), {});
+}
+
+// 8. Restored stats: partial or damaged days are normalized
+{
+  const key = Model.dateKeyFor(BASE_NOW);
+  const pruned = Model.pruneStats({ days: { [key]: { breaksTaken: 2, goodSec: "x", badSec: -5 } } }, BASE_NOW);
+  assert.deepEqual(pruned.days[key], { ...Model.emptyDay(), breaksTaken: 2 });
+  const s = Model.createState();
+  s.stats = Model.pruneStats({ days: { [key]: {} } }, BASE_NOW);
+  s.sittingStreakSec = 600; // a break only counts after sitting a while
+  Model.markBreakTaken(s, BASE_NOW);
+  assert.equal(s.stats.days[key].breaksTaken, 1);
+}
+
 // 9. Setup drift: only a sustained shift prompts, once, then cools down
 {
   const s = Model.createState();
@@ -342,7 +365,7 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(Model.setupBackInPlace(g, BASE_NOW + 10000), false, "unobserved time isn't recovery");
 }
 
-// 12. Glances interleaved with a shifted setup still add up to drift
+// 14. Glances interleaved with a shifted setup still add up to drift
 {
   const f = (shifted) => ({ present: true, calibrated: true, setupShifted: shifted });
   const away = { present: true, calibrated: true, lookingAway: true };
@@ -374,4 +397,101 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.equal(Model.trackSetupDrift(h, f(true), BASE_NOW + 82000), true, "time before the glance is kept");
 }
 
-console.log("PostureModel.js tests passed (12 suites)");
+// 15. A closed shutter credits neither away time nor sitting
+{
+  const cfg = Model.defaultSettings();
+  assert.equal(cfg.cameraFovDeg, 70);
+  assert.equal(Model.mergeSettings({ cameraFovDeg: 500 }).cameraFovDeg, 120);
+  assert.equal(Model.mergeSettings({ cameraFovDeg: "x" }).cameraFovDeg, 70);
+  const good = { present: true, calibrated: true, eval: { isBad: false, issues: [], severity: 0 } };
+  const s = Model.createState();
+  // 10 min seated...
+  for (let t = 0; t < 600; t++) {
+    Model.applyFrame(s, good, cfg, 1.0, BASE_NOW + t * 1000);
+    Model.tickErgonomics(s, cfg, true, BASE_NOW + t * 1000, false);
+  }
+  const streak = s.sittingStreakSec;
+  assert.ok(streak >= 590);
+  // ...then absent for 4 min, then the shutter closes for 10 min.
+  for (let t = 600; t < 840; t++) {
+    Model.applyFrame(s, { present: false }, cfg, 1.0, BASE_NOW + t * 1000);
+    Model.tickErgonomics(s, cfg, true, BASE_NOW + t * 1000, false);
+  }
+  s.postureStage = "red";
+  s.countedRedThisEpisode = true;
+  Model.markCameraBlocked(s);
+  let ev = [];
+  for (let t = 840; t < 1440; t++) ev = ev.concat(Model.tickErgonomics(s, cfg, false, BASE_NOW + t * 1000, false));
+  assert.equal(ev.filter(e => e.type === "break_completed").length, 0);
+  assert.equal(s.sittingStreakSec, streak, "the sitting streak is held, not reset");
+  assert.equal(s.awayDurationSec, 0, "away time doesn't carry across a closed shutter");
+  assert.equal(s.postureStage, "good", "an earlier alert doesn't resume");
+  assert.equal(s.countedRedThisEpisode, false);
+  // Shutter opens, still absent: only a full fresh absence completes the break.
+  let early = [], full = [];
+  for (let t = 1441; t < 1441 + 290; t++) {
+    Model.applyFrame(s, { present: false }, cfg, 1.0, BASE_NOW + t * 1000);
+    early = early.concat(Model.tickErgonomics(s, cfg, true, BASE_NOW + t * 1000, false));
+  }
+  assert.equal(early.filter(e => e.type === "break_completed").length, 0, "pre-shutter absence isn't counted");
+  for (let t = 1731; t < 1760; t++) {
+    Model.applyFrame(s, { present: false }, cfg, 1.0, BASE_NOW + t * 1000);
+    full = full.concat(Model.tickErgonomics(s, cfg, true, BASE_NOW + t * 1000, false));
+  }
+  assert.equal(full.filter(e => e.type === "break_completed").length, 1);
+}
+
+// 16. A sustained lid tilt prompts after a few seconds, once per cooldown
+{
+  const tilted = { present: true, calibrated: true, cameraTilted: true };
+  const level = { present: true, calibrated: true, cameraTilted: false };
+  const s = Model.createState();
+  let fired = 0;
+  for (let t = 0; t <= 4; t++) fired += Model.trackCameraTilt(s, tilted, BASE_NOW + t * 1000) ? 1 : 0;
+  assert.equal(fired, 0, "a brief tilt isn't enough");
+  fired += Model.trackCameraTilt(s, tilted, BASE_NOW + 5000) ? 1 : 0;
+  assert.equal(fired, 1);
+  // A level frame restarts the hold.
+  const r = Model.createState();
+  for (let t = 0; t < 4; t++) Model.trackCameraTilt(r, tilted, BASE_NOW + t * 1000);
+  Model.trackCameraTilt(r, level, BASE_NOW + 4000);
+  let again = false;
+  for (let t = 5; t < 9; t++) again = Model.trackCameraTilt(r, tilted, BASE_NOW + t * 1000) || again;
+  assert.equal(again, false, "level frames restart the hold");
+  // A gap in frames (camera paused) restarts it too.
+  const g = Model.createState();
+  for (let t = 0; t < 4; t++) Model.trackCameraTilt(g, tilted, BASE_NOW + t * 1000);
+  assert.equal(Model.trackCameraTilt(g, tilted, BASE_NOW + 60000), false);
+  // The shared drift cooldown applies.
+  const c = Model.createState();
+  Model.markDriftPromptShown(c, BASE_NOW);
+  let cool = false;
+  for (let t = 0; t < 30; t++) cool = Model.trackCameraTilt(c, tilted, BASE_NOW + t * 1000) || cool;
+  assert.equal(cool, false, "no tilt prompt during the drift cooldown");
+  // A baseline or mode change restarts the hold (it belongs to the old baseline).
+  const m = Model.createState();
+  for (let t = 0; t < 4; t++) Model.trackCameraTilt(m, tilted, BASE_NOW + t * 1000);
+  Model.resetSetupDrift(m);
+  assert.equal(Model.trackCameraTilt(m, tilted, BASE_NOW + 5000), false);
+  // A shutter closure restarts it as well.
+  const b = Model.createState();
+  for (let t = 0; t < 4; t++) Model.trackCameraTilt(b, tilted, BASE_NOW + t * 1000);
+  Model.markCameraBlocked(b);
+  assert.equal(Model.trackCameraTilt(b, tilted, BASE_NOW + 5000), false, "the shutter breaks the hold");
+}
+
+// 17. Shoulders out of view: no verdict, its own stage, recovers
+{
+  const s = Model.createState();
+  const cfg = Model.defaultSettings();
+  const red = { present: true, calibrated: true, eval: { isBad: true, primaryIssue: "turtleNeck", issues: ["turtleNeck"], severity: 2 } };
+  const cut = { present: true, calibrated: true, outOfFrame: true };
+  for (let i = 0; i < 10; i++) Model.applyFrame(s, cut, cfg, 1.0, BASE_NOW + i * 1000);
+  assert.equal(s.postureStage, "outOfFrame");
+  assert.deepEqual(s.issues, [], "no turtle neck from a guessed shoulder line");
+  assert.equal(s.present, true);
+  Model.applyFrame(s, red, cfg, 1.0, BASE_NOW + 11000);
+  assert.notEqual(s.postureStage, "outOfFrame", "back in view: tracking resumes");
+}
+
+console.log("PostureModel.js tests passed (17 suites)");

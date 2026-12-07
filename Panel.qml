@@ -85,7 +85,7 @@ Panel {
 
   readonly property string barGlyph: {
     if (effectiveStatus === "missingDeps" || effectiveStatus === "error" || effectiveStatus === "workerStopped") return "󰀪"
-    if (effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "cameraBusy" || effectiveStatus === "contextUnknown") return "󰏤"
+    if (effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "cameraBusy" || effectiveStatus === "cameraBlocked" || effectiveStatus === "contextUnknown") return "󰏤"
     if (postureMode === "standing") return "󰙃"
     return "󰠖"
   }
@@ -103,6 +103,17 @@ Panel {
     if (effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "missingDeps" || effectiveStatus === "uncalibrated" || effectiveStatus === "workerStopped" || effectiveStatus === "contextUnknown") return ""
     if (postureMode === "standing") return strings.t("stats.minutesShort").arg(Commons.I18n.formatNumber(standingStreakMin))
     return strings.t("stats.minutesShort").arg(Commons.I18n.formatNumber(sittingStreakMin))
+  }
+
+  // Recommended eye-to-screen range (about an arm's length).
+  readonly property string distanceRangeText: svc && svc.settings.distanceUnit === "ft"
+    ? strings.t("stats.inchesRange").arg(Commons.I18n.formatNumber(20)).arg(Commons.I18n.formatNumber(30))
+    : strings.t("stats.cmRange").arg(Commons.I18n.formatNumber(50)).arg(Commons.I18n.formatNumber(75))
+
+  function formatDistance(cm) {
+    if (svc && svc.settings.distanceUnit === "ft")
+      return strings.t("stats.inches").arg(Commons.I18n.formatNumber(Math.round(cm / 2.54)))
+    return strings.t("stats.cm").arg(Commons.I18n.formatNumber(Math.round(cm)))
   }
 
   function statusLabel(code) {
@@ -125,7 +136,7 @@ Panel {
 
   function tooltipText() {
     var s = statusLabel(effectiveStatus)
-    if (!svc || effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "cameraBusy" || effectiveStatus === "missingDeps" || effectiveStatus === "workerStopped" || effectiveStatus === "contextUnknown") {
+    if (!svc || effectiveStatus === "paused" || effectiveStatus === "snoozed" || effectiveStatus === "cameraBusy" || effectiveStatus === "cameraBlocked" || effectiveStatus === "missingDeps" || effectiveStatus === "workerStopped" || effectiveStatus === "contextUnknown") {
       return Model.sanitizeText(strings.t("tooltip.paused").arg(s), 140)
     }
     var modeTxt = postureMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")
@@ -174,7 +185,7 @@ Panel {
         color: root.statusColor
         mode: root.postureMode
         hunched: root.effectiveStatus === "grace" || root.effectiveStatus === "amber" || root.effectiveStatus === "red"
-        paused: root.effectiveStatus === "paused" || root.effectiveStatus === "snoozed" || root.effectiveStatus === "cameraBusy" || root.effectiveStatus === "contextUnknown"
+        paused: root.effectiveStatus === "paused" || root.effectiveStatus === "snoozed" || root.effectiveStatus === "cameraBusy" || effectiveStatus === "cameraBlocked" || root.effectiveStatus === "contextUnknown"
       }
 
       // Small state dot for immediate peripheral cue
@@ -511,7 +522,7 @@ Panel {
                   PlainText {
                     text: root.effectiveStatus === "amber" || root.effectiveStatus === "red" || root.effectiveStatus === "grace"
                       ? root.issueLabel(root.primaryIssue)
-                      : (root.svc && root.svc.workerDetail !== "" && (root.effectiveStatus === "cameraBusy" || root.effectiveStatus === "error" || root.effectiveStatus === "workerStopped")
+                      : (root.svc && root.svc.workerDetail !== "" && (root.effectiveStatus === "cameraBusy" || effectiveStatus === "cameraBlocked" || root.effectiveStatus === "error" || root.effectiveStatus === "workerStopped")
                         ? root.svc.workerDetail
                         : (root.postureMode === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")))
                     color: root.effectiveStatus === "red" ? "#FF6B6B"
@@ -818,7 +829,7 @@ Panel {
                   { key: "turtleNeck", label: strings.t("meter.turtleNeck") },
                   { key: "slouch", label: strings.t("meter.slouch") },
                   { key: "tilt", label: strings.t("meter.tilt") },
-                  { key: "proximity", label: strings.t("meter.proximity") }
+                  { key: "proximity", label: strings.t("meter.proximityAim").arg(root.distanceRangeText) }
                 ]
 
                 delegate: Column {
@@ -848,7 +859,13 @@ Panel {
                     }
 
                     PlainText {
-                      text: !available ? "—" : m.unit === "deg"
+                      // Screen distance shows the estimated distance when known.
+                      // The distance is measured even before calibration; the
+                      // bar below stays tied to the baseline-relative score.
+                      readonly property real cm: modelData.key === "proximity" && root.svc
+                        ? Number(root.svc.distanceCm) || 0 : 0
+                      text: cm > 0 ? root.formatDistance(cm) : !available ? "—"
+                        : m.unit === "deg"
                         ? strings.t("stats.degrees").arg(Commons.I18n.formatNumber(m.value, 1))
                         : strings.t("stats.percent").arg(Commons.I18n.formatNumber(m.value, 0))
                       color: score >= 0.95 ? barColor : root.dim
