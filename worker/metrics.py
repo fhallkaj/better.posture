@@ -535,6 +535,70 @@ def shoulders_in_view(
     return max(ys) <= bottom
 
 
+def shoulders_cropped(keypoints: Sequence[Sequence[float]], pad_info: Any,
+                      face_min_conf: float = 0.26,
+                      x_bounds: Tuple[float, float] = (0.0, 1.0),
+                      baselines: Optional[Sequence[Optional[Dict[str, Any]]]] = None) -> bool:
+    """Facing the camera (nose and both eyes clear) with the shoulders at or
+    past the picture's bottom edge, whether or not the model was confident
+    about them: the user should tilt the screen down or step back."""
+    face = face_features(keypoints, face_min_conf)
+    if face is None:
+        return False
+    # Facing this camera: a head turned to another screen is "elsewhere".
+    # Judged as facing_elsewhere() does, against each applicable calibration:
+    # head turn relative to the calibrated angle (skipped for an old
+    # baseline without the geometry; absolute without a calibration), and an
+    # edge position only counts as "off to the side" away from the
+    # calibrated spot.
+    off = _nose_offset_along_eyes(face)
+    if off is None:
+        return False
+    x0, x1 = x_bounds
+    m = ATTENTION["edgeMargin"] * max(1e-4, x1 - x0)
+    at_edge = not (x0 + m <= face["eyeMidX"] <= x1 - m)
+    refs = [b for b in (baselines or []) if b] or [None]
+    facing = False
+    for ref in refs:
+        base_off = _nose_offset_along_eyes(ref) if ref else 0.0
+        turn_ok = base_off is None or abs(off - base_off) <= ATTENTION["maxNoseOffset"]
+        edge_ok = not at_edge
+        if at_edge and ref:
+            try:
+                edge_ok = abs(face["eyeMidX"] - float(ref["eyeMidX"])) < ATTENTION["sameSpotX"]
+            except (KeyError, TypeError, ValueError):
+                edge_ok = False
+        if turn_ok and edge_ok:
+            facing = True
+    if not facing:
+        return False
+    return not shoulders_in_view(keypoints, pad_info)
+
+
+def face_features(keypoints: Sequence[Sequence[float]], min_conf: float = 0.26) -> Optional[Dict[str, Any]]:
+    """Eye and nose geometry alone (no shoulders needed), for the frontal
+    check and the eye-span distance estimate."""
+    try:
+        nose, l_eye, r_eye = (keypoints[i] for i in (KP_NOSE, KP_LEFT_EYE, KP_RIGHT_EYE))
+        if any(float(kp[2]) < min_conf for kp in (nose, l_eye, r_eye)):
+            return None
+        l_xy = (float(l_eye[1]), float(l_eye[0]))
+        r_xy = (float(r_eye[1]), float(r_eye[0]))
+        eye_width = _dist(l_xy, r_xy)
+        if eye_width < 0.01:
+            return None
+        return {
+            "eyeWidth": eye_width,
+            "eyeMidX": 0.5 * (l_xy[0] + r_xy[0]),
+            "eyeMidY": 0.5 * (l_xy[1] + r_xy[1]),
+            "noseX": float(nose[1]),
+            "noseY": float(nose[0]),
+            "eyeRollDeg": _horizontal_angle_deg(l_xy, r_xy),
+        }
+    except (IndexError, TypeError, ValueError):
+        return None
+
+
 def suggest_posture_mode(
     features: Dict[str, Any],
     baselines: Dict[str, Dict[str, float]],

@@ -185,6 +185,16 @@ class TiltTrackerTests(unittest.TestCase):
         self.assertIsNone(self.t.offset_rows)
 
 
+class TiltFollowedTests(unittest.TestCase):
+    def test_bounds(self):
+        import posture_worker as pw
+        self.assertTrue(pw.tilt_followed(0.05, 0.05))
+        self.assertTrue(pw.tilt_followed(0.0, 0.005), "below the check threshold")
+        self.assertFalse(pw.tilt_followed(-0.05, 0.05), "opposite direction")
+        self.assertFalse(pw.tilt_followed(0.01, 0.05), "user barely moved")
+        self.assertFalse(pw.tilt_followed(0.20, 0.02), "user moved far more: not a rotation")
+
+
 class CaptureOffsetTests(unittest.TestCase):
     def test_median_of_samples(self):
         self.assertEqual(tilt.capture_offset([(1, 4.0), (1, 5.0), (1, 4.5)], 1), 4.5)

@@ -33,7 +33,11 @@ def tilt_followed(user_dy: Optional[float], background_dy: float) -> bool:
     camera that moved with the user (a desk raised) shifts only the background."""
     if abs(background_dy) < TILT_CHECK_MIN_DY:
         return True
-    return user_dy is not None and user_dy * background_dy > 0 and abs(user_dy) >= 0.5 * abs(background_dy)
+    if user_dy is None or user_dy * background_dy <= 0:
+        return False
+    # Same direction and roughly the same size (a rotation moves everything
+    # alike); far more or far less user motion points to camera translation.
+    return 0.5 * abs(background_dy) <= abs(user_dy) <= 2.0 * abs(background_dy) + TILT_CHECK_MIN_DY
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
@@ -1113,9 +1117,19 @@ class PostureWorker:
             feats = metrics.extract_features(kps)
             # Shoulders at or below the picture's bottom edge are guessed by
             # the model: no posture can be read from them (and a calibration
-            # mustn't learn them).
-            shoulders_visible = bool(feats) and metrics.shoulders_in_view(kps, pad_info)
-            if feats and not shoulders_visible:
+            # mustn't learn them). With full features that's a plain geometric
+            # gate; without them (a cut-off shoulder too unsure for features),
+            # a clear face looking at this camera stands in for the user.
+            x_bounds = metrics.image_x_bounds(pad_info)
+            if self.auto_stand_detect:
+                refs = [b for b in self.baselines.values() if b] or [None]
+            else:
+                refs = [self.baselines.get(self.mode)]
+            bottom_clipped = (
+                metrics.shoulders_cropped(kps, pad_info, x_bounds=x_bounds, baselines=refs) if feats is None
+                else not metrics.shoulders_in_view(kps, pad_info)
+            )
+            if feats and bottom_clipped:
                 feats = dict(feats, framingOk=False)
             framing_ok = bool(feats and feats.get("framingOk"))
             # At the desk but facing another screen: no posture verdict, and
@@ -1123,24 +1137,22 @@ class PostureWorker:
             # With sit/stand detection on, a pose that matches any calibrated
             # mode (e.g. standing while in seated mode) is not "elsewhere", so
             # detection can see it. Otherwise only the active baseline counts.
-            x_bounds = metrics.image_x_bounds(pad_info)
-            if self.auto_stand_detect:
-                refs = [b for b in self.baselines.values() if b] or [None]
-            else:
-                refs = [self.baselines.get(self.mode)]
+            # Full features get the usual attention check first, clipped or not.
             looking_away = not self.calibrating_mode and (
-                (feats is None and metrics.partially_visible(kps))
+                (feats is None and not bottom_clipped and metrics.partially_visible(kps))
                 or (feats is not None and all(
                     metrics.facing_elsewhere(feats, ref, x_bounds) for ref in refs
                 ))
             )
 
-            out_of_frame = bool(feats) and not shoulders_visible and not looking_away and not self.calibrating_mode
+            # Also during a capture: a cut-off frame is neither sampled nor
+            # smoothed or evaluated.
+            out_of_frame = bottom_clipped and not looking_away
 
             payload: Dict[str, Any] = {
                 "type": "frame",
                 "ts": captured_at,
-                "present": bool(feats) or looking_away,
+                "present": bool(feats) or looking_away or out_of_frame,
                 "framingOk": framing_ok,
                 "mode": self.mode,
             }
@@ -1178,6 +1190,12 @@ class PostureWorker:
                 self.smoothed_ref = None
                 payload["outOfFrame"] = True
                 payload["calibrated"] = self.mode in self.baselines
+                # Distance comes from the eyes, not the shoulders: still valid.
+                face = metrics.face_features(kps)
+                if metrics.frontal_for_distance(face):
+                    dist = metrics.estimate_distance_cm(face.get("eyeWidth"), pad_info, self.camera_fov_deg)
+                    if dist is not None:
+                        payload["distanceCm"] = dist
             elif feats:
                 # Raw average: used as-is for a baseline whose lid angle isn't
                 # known (and for distance).
@@ -1237,31 +1255,39 @@ class PostureWorker:
                 active_base = self.baselines.get(self.mode)
                 level = level_by_mode.get(self.mode, self.smoothed)
                 if self.auto_stand_detect and not self.calibrating_mode:
-                    # The corrected separation guard only applies when both modes
-                    # were compared in corrected coordinates; otherwise raw.
-                    base_shift = {}
-                    for m, rows in (self.baseline_tilt.items() if len(mode_ref_modes) == 2 else ()):
-                        dy = tilt.rows_to_norm_dy(rows, pad_info)
-                        if dy is not None:
-                            base_shift[m] = dy
-                    suggested = metrics.suggest_posture_mode(level, self.baselines, self.mode,
-                                                             features_by_mode=mode_features,
-                                                             baseline_shift_by_mode=base_shift)
+                    # The baselines' capture angles, when both are known: their
+                    # separation in a common lid reference.
+                    known = {}
+                    if "seated" in self.baseline_tilt and "standing" in self.baseline_tilt:
+                        for m, rows in self.baseline_tilt.items():
+                            dy = tilt.rows_to_norm_dy(rows, pad_info)
+                            if dy is not None:
+                                known[m] = dy
                     if not tilt_consistent:
                         # Background moved but the user didn't follow: lid tilt
                         # and camera translation (or standing up while tilting)
                         # can't be told apart here. Compare raw, as without tilt
                         # tracking, rather than switch on an ambiguous correction.
-                        # The baselines' own capture angles are still known, so
-                        # their separation guard stays in the common reference.
-                        known = {}
-                        if "seated" in self.baseline_tilt and "standing" in self.baseline_tilt:
-                            for m, rows in self.baseline_tilt.items():
-                                dy = tilt.rows_to_norm_dy(rows, pad_info)
-                                if dy is not None:
-                                    known[m] = dy
-                        suggested = metrics.suggest_posture_mode(self.smoothed, self.baselines, self.mode,
+                        live = None
+                    else:
+                        live = mode_features
+                    if len(mode_ref_modes) == 2 and live is not None:
+                        suggested = metrics.suggest_posture_mode(level, self.baselines, self.mode,
+                                                                 features_by_mode=live,
                                                                  baseline_shift_by_mode=known)
+                    else:
+                        # At least one mode is compared raw: switch only when
+                        # the baselines are distinct both as captured and in a
+                        # common reference (when known).
+                        feats_raw = self.smoothed if live is None else level
+                        suggested = metrics.suggest_posture_mode(feats_raw, self.baselines, self.mode,
+                                                                 features_by_mode=live)
+                        if known and suggested != self.mode:
+                            common = metrics.suggest_posture_mode(feats_raw, self.baselines, self.mode,
+                                                                  features_by_mode=live,
+                                                                  baseline_shift_by_mode=known)
+                            if common != suggested:
+                                suggested = self.mode
                     payload["suggestedMode"] = suggested
                 dist = (
                     metrics.estimate_distance_cm(self.smoothed.get("eyeWidth"), pad_info, self.camera_fov_deg)
