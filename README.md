@@ -52,7 +52,7 @@ A local, privacy-first **Omarchy shell plugin** that watches your posture and tu
 
 - **100% offline:** The MoveNet SinglePose Lightning v4 ONNX model is bundled in `models/` (verified by SHA-256). No runtime network requests are ever made.
 - **No images saved:** Webcam frames are processed in memory and immediately discarded; even the temporary calibration preview is streamed in memory only.
-- **Local state only:** Calibration baselines and 7-day aggregated posture stats are stored locally in `~/.local/state/better.posture/`.
+- **Local state only:** Calibration baselines (plus up to 5 earlier ones per mode, so a desk or screen position you've used before is recognised without recalibrating; `omarchy-shell better.posture forgetSetups` clears them) and 7-day aggregated posture stats are stored locally in `~/.local/state/better.posture/`.
 - **Camera access:** better.posture opens the camera only while it is monitoring, and releases it on screen lock, when idle, or when another app wants the webcam. It can't control what other software on your computer does with the camera; a physical shutter is the reliable way to block it (the plugin notices a closed shutter and stops judging posture).
 
 ## CLI / Hyprland Keybindings

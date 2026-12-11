@@ -23,6 +23,7 @@ COMMANDS = {
     "calibrate": "Open guided calibration: seated | standing (default: current mode)",
     "quickCalibrate": "Hands-free 2-second recalibration",
     "markBreak": "Mark a sitting break as taken",
+    "forgetSetups": "Forget saved earlier calibrations (the current ones stay)",
     "stretch": "Start a 30-second stretch",
     "retry": "Restart the posture detector",
     "testGlow": "Preview the edge glow: amber | red | break_cyan | stretch_green",

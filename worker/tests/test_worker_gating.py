@@ -596,5 +596,87 @@ class WorkerCameraOpenTests(unittest.TestCase):
         busy.assert_called_once_with("cam0", self_holds=True)
 
 
+def _sb(**kw):
+    b = {"shoulderWidth": 0.47, "headToShoulderRatio": 0.4, "neckLengthNorm": 0.5,
+         "noseY": 0.5, "shoulderMidY": 0.78, "shoulderMidX": 0.50}
+    b.update(kw)
+    return b
+
+
+class SavedSetupMatchTests(unittest.TestCase):
+    def setUp(self):
+        self.w = posture_worker.PostureWorker(model_path="unused.onnx")
+        self.active = _sb()
+        self.w.mode = "seated"
+        self.w.auto_stand_detect = True
+
+    def test_matches_a_saved_position_near_the_active_one(self):
+        # 0.10 apart: below the recalibration-prompt threshold, still recognised.
+        saved = {"mode": "seated", "id": 1, "baseline": _sb(shoulderMidX=0.60)}
+        self.w.saved_setups = [saved]
+        self.w.smoothed = _sb(shoulderMidX=0.60)
+        self.assertEqual(self.w._saved_setup_match(self.active), {"mode": "seated", "id": 1})
+
+    def test_not_while_still_at_the_active_setup(self):
+        self.w.saved_setups = [{"mode": "seated", "id": 1, "baseline": _sb(shoulderMidX=0.54)}]
+        self.w.smoothed = _sb(shoulderMidX=0.53)
+        self.assertIsNone(self.w._saved_setup_match(self.active))
+
+    def test_manual_mode_only_considers_its_own_setups(self):
+        stand = {"mode": "standing", "id": 2, "baseline": _sb(shoulderMidY=0.55)}
+        sit = {"mode": "seated", "id": 3, "baseline": _sb(shoulderMidY=0.56)}
+        self.w.saved_setups = [stand, sit]
+        self.w.smoothed = _sb(shoulderMidY=0.555)
+        self.assertIsNone(self.w._saved_setup_match(self.active), "ambiguous with auto detection")
+        self.w.auto_stand_detect = False
+        self.assertEqual(self.w._saved_setup_match(self.active), {"mode": "seated", "id": 3})
+        self.w.saved_setups = [stand]
+        self.assertIsNone(self.w._saved_setup_match(self.active))
+
+    def test_lid_tilt_onto_a_saved_position_is_vetoed(self):
+        self.w.saved_setups = [{"mode": "seated", "id": 1, "baseline": _sb(shoulderMidY=0.60)}]
+        self.w.smoothed = _sb(shoulderMidY=0.60)          # raw: at the saved spot
+        corrected = _sb(shoulderMidY=0.78)                # tilt-corrected: still here
+        self.assertIsNone(self.w._saved_setup_match(self.active, corrected))
+        self.assertIsNotNone(self.w._saved_setup_match(self.active, _sb(shoulderMidY=0.60)))
+
+    def test_other_modes_current_baseline_there_too_is_ambiguous(self):
+        self.w.baselines = {"seated": self.active, "standing": _sb(shoulderMidX=0.30)}
+        self.w.saved_setups = [{"mode": "seated", "id": 1, "baseline": _sb(shoulderMidX=0.30)}]
+        self.w.smoothed = _sb(shoulderMidX=0.30)
+        self.assertIsNone(self.w._saved_setup_match(self.active))
+        self.w.auto_stand_detect = False
+        self.assertEqual(self.w._saved_setup_match(self.active), {"mode": "seated", "id": 1})
+
+    def test_restored_setup_keeps_its_lid_angle_this_session(self):
+        a, b = _sb(), _sb(shoulderMidX=0.30)
+        self.w.baselines = {"seated": a}
+        self.w.baseline_tilt = {"seated": 4.0}
+        self.w._handle_command({"cmd": "configure", "baselines": {"seated": b}})
+        self.assertNotIn("seated", self.w.baseline_tilt, "a new baseline has no known angle")
+        self.w._handle_command({"cmd": "configure", "baselines": {"seated": a}})
+        self.assertEqual(self.w.baseline_tilt.get("seated"), 4.0)
+        # Not across a new tilt reference.
+        self.w._handle_command({"cmd": "configure", "baselines": {"seated": b}})
+        self.w.tilt.reset()
+        self.w._handle_command({"cmd": "configure", "baselines": {"seated": a}})
+        self.assertNotIn("seated", self.w.baseline_tilt)
+
+    def test_forgetting_setups_drops_their_lid_angles(self):
+        a, b = _sb(), _sb(shoulderMidX=0.30)
+        self.w.baselines = {"seated": a}
+        self.w.baseline_tilt = {"seated": 4.0}
+        self.w._handle_command({"cmd": "configure", "baselines": {"seated": b},
+                                "setups": [{"mode": "seated", "id": 1, "baseline": a}]})
+        self.assertEqual(len(self.w.setup_tilt), 1)
+        self.w._handle_command({"cmd": "configure", "setups": []})
+        self.assertEqual(self.w.setup_tilt, {})
+
+    def test_configure_validates_setups(self):
+        self.w._handle_command({"cmd": "configure", "setups": [
+            {"mode": "seated", "id": 1, "baseline": _sb()}, {"mode": "x", "id": 2, "baseline": _sb()}]})
+        self.assertEqual([s["id"] for s in self.w.saved_setups], [1])
+
+
 if __name__ == "__main__":
     unittest.main()

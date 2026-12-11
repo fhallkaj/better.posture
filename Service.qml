@@ -53,6 +53,11 @@ Item {
   property string activeDevice: ""
   property var availableCameras: []
   property var baselines: ({})
+  // Earlier calibrations, newest first per mode (see PostureModel.pushSetupHistory).
+  property var setupHistory: ({ seated: [], standing: [] })
+  property bool _baselinesLoaded: false   // the stored file was read and parsed
+  property bool _savedSetupMatching: false
+  property real _savedMatchSinceMs: 0
 
   // Worker restart policy: capped exponential backoff, then a terminal
   // "workerStopped" state until the user explicitly retries.
@@ -411,6 +416,8 @@ Item {
     var nextBases = {}
     for (var k in baselines) nextBases[k] = baselines[k]
     nextBases[savedMode] = baseline
+    // The replaced baseline is kept as a saved setup, to be recognised later.
+    setupHistory = Model.pushSetupHistory(setupHistory, savedMode, baselines[savedMode], baseline, Date.now())
     baselines = nextBases
     saveBaselines()
     _state.mode = savedMode
@@ -425,6 +432,37 @@ Item {
     _autoCloseAfterPersist = calibrationOpen
     sendWorkerConfig()
     syncSnapshot()
+  }
+
+  // Switches to a saved setup's baseline (the user is back at that desk or
+  // screen position); the current baseline becomes a saved setup.
+  function applySavedSetup(modeName, id) {
+    var r = Model.takeSetup(setupHistory, baselines, modeName, id, Date.now())
+    if (!r) return
+    var nextBases = {}
+    for (var k in baselines) nextBases[k] = baselines[k]
+    nextBases[modeName] = r.baseline
+    setupHistory = r.history
+    baselines = nextBases
+    saveBaselines()
+    _state.mode = modeName
+    _state.postureStage = "good"
+    _state.badDurationSec = 0
+    sendWorkerConfig()
+    syncSnapshot()
+    // A recalibration prompt already on screen is answered by the switch.
+    if (wakeOverlay.opened && wakeOverlay.stage === "prompt") wakeOverlay.dismiss()
+    // An informational notice: never replace a running reminder's countdown.
+    if (!overlaySuppressed && !breakPill.opened) {
+      var modeLabel = modeName === "standing" ? strings.t("mode.standing") : strings.t("mode.seated")
+      breakPill.show("setup", strings.t("pill.setup.title"), strings.t("pill.setup.body").arg(modeLabel), 6)
+    }
+  }
+
+  function forgetSavedSetups() {
+    setupHistory = Model.emptySetupHistory()
+    saveBaselines()
+    sendWorkerConfig()
   }
 
   function baselineWarningText(w) {
@@ -596,6 +634,8 @@ Item {
     }
     if (!hasActiveBaseline || shouldPauseCamera || overlaySuppressed || calibrationOpen || wakeOverlay.opened) return
     if (!userPresent || _lastFrameLookingAway || postureStage === "elsewhere" || postureStage === "outOfFrame" || workerStatus !== "running") return
+    // A drift/tilt prompt waits while a saved setup is being recognised.
+    if (_savedSetupMatching && !pendingWakePrompt) return
     var why = pendingWakePrompt ? "wake" : "drift"
     // A drift prompt needs one of its reasons to still be visible right now.
     var shiftNow = _shiftPromptPending && _latestFrameShifted && nowMs - _lastShiftedFrameMs <= 2000
@@ -847,6 +887,7 @@ Item {
       mode: _state.mode,
       autoStandDetect: settings.autoStandDetect,
       baselines: baselines,
+      setups: Model.setupsForWorker(setupHistory),
       paused: shouldPauseCamera && !calibrationOpen,
       captureAllowed: captureAllowed,
       captureUntilMs: captureUntilMs()
@@ -998,6 +1039,13 @@ Item {
       if (_tiltPromptPending && now - _lastTiltedFrameMs >= driftPromptExpiryMs) _tiltPromptPending = false
       if (pendingDriftPrompt && !_shiftPromptPending && !_tiltPromptPending) pendingDriftPrompt = false
       _latestFrameShifted = msg.setupShifted === true
+      // A saved setup is being recognised: recalibration prompts wait (see
+      // maybeShowWakePrompt) until it's applied or falls through.
+      // Bounded: candidates that keep alternating can't hold prompts off forever.
+      if (!msg.setupMatch) _savedMatchSinceMs = 0
+      else if (!_savedMatchSinceMs) _savedMatchSinceMs = now
+      _savedSetupMatching = !!msg.setupMatch && !shouldPauseCamera && !calibrationOpen &&
+        now - _savedMatchSinceMs < 2 * 15000
       // A large lid tilt is tracked separately: a queued prompt is re-checked
       // against the evidence that queued it.
       _latestFrameTilted = msg.cameraTilted === true
@@ -1054,6 +1102,14 @@ Item {
           // Moved back before the prompt could be shown: nothing to recalibrate.
           _shiftPromptPending = false
           pendingDriftPrompt = _tiltPromptPending
+        }
+        // Back at a saved setup: use its baseline instead of asking.
+        // Not during a capture (e.g. a hands-free quick calibration): it is
+        // assessed against the baseline that was active when it started.
+        if (calibrationRunning) Model.resetSetupMatch(_state)
+        else {
+          var savedMatch = Model.trackSetupMatch(_state, msg, now)
+          if (savedMatch) applySavedSetup(savedMatch.mode, savedMatch.id)
         }
       }
       syncSnapshot()
@@ -1351,7 +1407,11 @@ Item {
         if (str.indexOf("B:") === 0) {
           try {
             var parsedB = JSON.parse(str.slice(2))
-            if (parsedB && typeof parsedB === "object") root.baselines = Model.validBaselines(parsedB)
+            if (parsedB && typeof parsedB === "object") {
+              root.setupHistory = Model.validSetupHistory(parsedB.setupHistory)
+              root.baselines = Model.validBaselines(parsedB)
+              root._baselinesLoaded = true   // read (or absent: "{}"), not failed
+            }
           } catch (e) {}
         } else if (str.indexOf("S:") === 0) {
           try {
@@ -1396,6 +1456,7 @@ Item {
         if (wakeOverlay.opened) wakeOverlay.showResult(false, root.calibrationNotice)
         return
       }
+      root._baselinesLoaded = true   // the file now holds what's in memory
       if (wakeMsg !== "" && wakeOverlay.opened) wakeOverlay.showResult(true, wakeMsg)
       if (wanted && root.calibrationOpen && !root.calibrationRunning) calibrationAutoCloseTimer.restart()
     }
@@ -1407,7 +1468,10 @@ Item {
   }
 
   function saveBaselines() {
-    var json = JSON.stringify(baselines)
+    var data = {}
+    for (var k in baselines) data[k] = baselines[k]
+    data.setupHistory = setupHistory
+    var json = JSON.stringify(data)
     baselineWriter.command = [
       "bash", "-lc",
       root.atomicWriteScript,
@@ -1553,6 +1617,13 @@ Item {
       return "ok"
     }
 
+    function forgetSetups(): string {
+      // Before the stored file is read, saving would overwrite the calibrations.
+      if (!root._baselinesLoaded) return "not ready, try again"
+      root.forgetSavedSetups()
+      return "cleared (saving to disk in the background)"
+    }
+
     function status(): string {
       return JSON.stringify({
         status: root.effectiveStatus,
@@ -1568,6 +1639,7 @@ Item {
           seated: root.hasSeatedBaseline,
           standing: root.hasStandingBaseline
         },
+        savedSetups: Model.setupHistoryCount(root.setupHistory),
         suppressed: root.overlaySuppressed,
         panelConnected: Bus.listenerCount() > 0,
         context: {

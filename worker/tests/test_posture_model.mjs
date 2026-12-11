@@ -494,4 +494,81 @@ const BASE_NOW = Date.UTC(2026, 10, 28, 10, 0, 0);
   assert.notEqual(s.postureStage, "outOfFrame", "back in view: tracking resumes");
 }
 
-console.log("PostureModel.js tests passed (17 suites)");
+
+// 18. Saved setups: history kept on recalibration, recognised after a steady match
+{
+  const B = (o) => Object.assign({ shoulderWidth: 0.47, headToShoulderRatio: 0.4, neckLengthNorm: 0.5, noseY: 0.5, shoulderMidY: 0.78, shoulderMidX: 0.5 }, o);
+  const home = B({});
+  const office = B({ shoulderMidX: 0.3, shoulderMidY: 0.6, shoulderWidth: 0.35 });
+  let h = Model.emptySetupHistory();
+  h = Model.pushSetupHistory(h, "seated", null, home, BASE_NOW);
+  assert.equal(h.seated.length, 0, "first calibration: nothing to keep");
+  h = Model.pushSetupHistory(h, "seated", home, office, BASE_NOW);
+  assert.equal(h.seated.length, 1);
+  assert.deepEqual(h.seated[0].baseline, home);
+  h = Model.pushSetupHistory(h, "seated", office, B({ shoulderMidX: 0.31, shoulderMidY: 0.61, shoulderWidth: 0.36 }), BASE_NOW + 1);
+  assert.equal(h.seated.length, 1, "a retake at the same spot isn't a new setup");
+  // Recalibrating at a saved spot drops that saved copy.
+  const h2 = Model.pushSetupHistory(h, "seated", office, B({ shoulderMidX: 0.51 }), BASE_NOW + 2);
+  assert.equal(h2.seated.length, 1);
+  assert.deepEqual(h2.seated[0].baseline, office);
+  // Capped, newest first, unique ids.
+  let c = Model.emptySetupHistory();
+  let prev = null;
+  for (let i = 0; i < 8; i++) {
+    const b = B({ shoulderMidX: 0.1 + i * 0.1 });
+    c = Model.pushSetupHistory(c, "standing", prev, b, BASE_NOW);
+    prev = b;
+  }
+  assert.equal(c.standing.length, 5);
+  assert.equal(c.standing[0].baseline.shoulderMidX.toFixed(1), "0.7");
+  assert.equal(new Set(c.standing.map(e => e.id)).size, 5);
+  // Taking a saved setup swaps it with the active baseline.
+  const id = h.seated[0].id;
+  const t = Model.takeSetup(h, { seated: office }, "seated", id, BASE_NOW + 5);
+  assert.deepEqual(t.baseline, home);
+  assert.equal(t.history.seated.length, 1);
+  assert.deepEqual(t.history.seated[0].baseline, office);
+  assert.equal(Model.takeSetup(h, { seated: office }, "seated", 12345, BASE_NOW), null);
+  assert.equal(Model.setupsForWorker(t.history).length, 1);
+  // Junk in the stored file is dropped.
+  const v = Model.validSetupHistory({ seated: [{ id: 1, baseline: home }, { id: 1, baseline: home }, { id: "x", baseline: home }, { id: 2, baseline: { shoulderWidth: 1 } }], standing: "nope" });
+  assert.equal(v.seated.length, 1);
+  assert.deepEqual(v.standing, []);
+  assert.deepEqual(Model.validSetupHistory(null), { seated: [], standing: [] });
+  const legacy = Object.assign({}, home); delete legacy.shoulderMidX;
+  assert.equal(Model.pushSetupHistory(Model.emptySetupHistory(), "seated", legacy, office, BASE_NOW).seated.length, 0,
+    "a calibration without a position can't be recognised: not kept");
+
+  // Recognition needs a steady match.
+  const match = { present: true, calibrated: true, setupShifted: true, setupMatch: { mode: "seated", id: 7 } };
+  const s = Model.createState();
+  let got = null;
+  for (let i = 0; i <= 14 && !got; i++) got = Model.trackSetupMatch(s, match, BASE_NOW + i * 1000);
+  assert.equal(got, null, "not before 15 s");
+  got = Model.trackSetupMatch(s, match, BASE_NOW + 15000);
+  assert.deepEqual(got, { mode: "seated", id: 7 });
+  // A different setup restarts; a glance doesn't credit time; a long gap resets.
+  const r = Model.createState();
+  for (let i = 0; i < 10; i++) Model.trackSetupMatch(r, match, BASE_NOW + i * 1000);
+  Model.trackSetupMatch(r, Object.assign({}, match, { setupMatch: { mode: "seated", id: 8 } }), BASE_NOW + 10000);
+  got = null;
+  for (let i = 11; i < 20 && !got; i++) got = Model.trackSetupMatch(r, match, BASE_NOW + i * 1000);
+  assert.equal(got, null, "switching setups restarts the count");
+  const g = Model.createState();
+  for (let i = 0; i < 10; i++) Model.trackSetupMatch(g, match, BASE_NOW + i * 1000);
+  assert.equal(Model.trackSetupMatch(g, match, BASE_NOW + 40000), null, "a gap restarts");
+  const a = Model.createState();
+  for (let i = 0; i < 10; i++) Model.trackSetupMatch(a, match, BASE_NOW + i * 1000);
+  Model.trackSetupMatch(a, { present: true, calibrated: true, lookingAway: true }, BASE_NOW + 10000);
+  got = null;
+  for (let i = 11; i <= 15 && !got; i++) got = Model.trackSetupMatch(a, match, BASE_NOW + i * 1000);
+  assert.equal(got, null, "the glance interval isn't credited");
+  // A baseline or mode change restarts it.
+  const z = Model.createState();
+  for (let i = 0; i < 14; i++) Model.trackSetupMatch(z, match, BASE_NOW + i * 1000);
+  Model.resetSetupDrift(z);
+  assert.equal(Model.trackSetupMatch(z, match, BASE_NOW + 15000), null);
+}
+
+console.log("PostureModel.js tests passed (18 suites)");

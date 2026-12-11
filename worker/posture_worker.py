@@ -473,6 +473,10 @@ class PostureWorker:
         self.tilt_generation = 0
         self.smoothed_ref: Optional[Dict[str, Any]] = None  # average in tilt-reference coordinates
         self.baselines: Dict[str, Dict[str, float]] = {}
+        self.saved_setups: list = []  # earlier calibrations' setups, for recognition
+        # Lid angles of baselines replaced this session (by content), so a
+        # saved setup restored later keeps its tilt reference: key -> (generation, rows).
+        self.setup_tilt: Dict[str, Tuple[int, float]] = {}
 
         self.preview_enabled = False
         self.fast_capture = False
@@ -581,14 +585,26 @@ class PostureWorker:
                 }
                 for m in ("seated", "standing"):
                     if new_bases.get(m) != self.baselines.get(m):
+                        self._remember_tilt(m)
                         # A reviewed capture that was kept takes its capture
-                        # angle; any other change has no known angle.
+                        # angle; a baseline from earlier this session (a saved
+                        # setup restored) gets its own back; any other change
+                        # has no known angle.
                         cand = self.pending_tilt.pop(m, None)
+                        recalled = self._recall_tilt(new_bases.get(m))
                         if cand is not None and cand[0] == new_bases.get(m):
                             self.baseline_tilt[m] = cand[1]
+                        elif recalled is not None:
+                            self.baseline_tilt[m] = recalled
                         else:
                             self.baseline_tilt.pop(m, None)
                 self.baselines = new_bases
+            if "setups" in msg:
+                self.saved_setups = metrics.valid_saved_setups(msg["setups"])
+                # Forgotten or evicted calibrations leave the tilt memory too.
+                keep = {self._baseline_key(s["baseline"]) for s in self.saved_setups}
+                keep |= {self._baseline_key(b) for b in self.baselines.values()}
+                self.setup_tilt = {k: v for k, v in self.setup_tilt.items() if k in keep}
             first_config = not self.configured
             self.configured = True
             if "captureAllowed" in msg:
@@ -879,6 +895,70 @@ class PostureWorker:
                 return False
         return True
 
+    @staticmethod
+    def _baseline_key(baseline: Any) -> Optional[str]:
+        try:
+            return json.dumps(baseline, sort_keys=True)
+        except (TypeError, ValueError):
+            return None
+
+    def _remember_tilt(self, mode: str) -> None:
+        """Keep the lid angle of mode's baseline before it's replaced."""
+        if mode not in self.baseline_tilt or mode not in self.baselines:
+            return
+        key = self._baseline_key(self.baselines[mode])
+        if key is None:
+            return
+        self.setup_tilt.pop(key, None)
+        self.setup_tilt[key] = (self.tilt.generation, self.baseline_tilt[mode])
+        while len(self.setup_tilt) > 24:
+            self.setup_tilt.pop(next(iter(self.setup_tilt)))
+
+    def _recall_tilt(self, baseline: Any) -> Optional[float]:
+        """A remembered lid angle, while it's in the current tilt reference."""
+        if not baseline:
+            return None
+        entry = self.setup_tilt.get(self._baseline_key(baseline) or "")
+        if entry is None or entry[0] != self.tilt.generation:
+            return None
+        return entry[1]
+
+    def _saved_setup_match(self, active_base: Optional[Dict[str, Any]],
+                           level: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+        """The saved setup the user is clearly back at (and clearly not at the
+        active baseline's position). Saved setups were captured raw, like the
+        baselines: the uncorrected position is compared. A lid tilt can move
+        the raw position onto a saved one, so the tilt-corrected position
+        (level) must be away from the active baseline too. Without automatic
+        sit/stand detection only the current mode's setups are eligible."""
+        if not self.saved_setups or not self.smoothed:
+            return None
+        cands = self.saved_setups if self.auto_stand_detect else [
+            s for s in self.saved_setups if s["mode"] == self.mode]
+        match = metrics.match_saved_setup(self.smoothed, cands)
+        if match is None:
+            return None
+        d_active = metrics.setup_distance(self.smoothed, active_base)
+        d_saved = next((metrics.setup_distance(self.smoothed, s["baseline"]) for s in cands
+                        if s["id"] == match["id"] and s["mode"] == match["mode"]), None)
+        if d_active is None or d_saved is None:
+            return None
+        if d_active <= 1.0 or d_active < 2.0 * d_saved:
+            return None  # still at (or about as near) the active setup
+        if level is not None and level is not self.smoothed:
+            d_level = metrics.setup_distance(level, active_base)
+            if d_level is not None and d_level <= 1.0:
+                return None  # the lid moved, the user didn't
+        if self.auto_stand_detect:
+            # The other mode's current baseline at this position too: sitting
+            # and standing can't be told apart here (sit/stand detection decides).
+            for m, b in self.baselines.items():
+                if m != self.mode:
+                    d = metrics.setup_distance(self.smoothed, b)
+                    if d is not None and d <= 1.0:
+                        return None
+        return match
+
     def _finish_calibration(self) -> None:
         target_mode = self.calibrating_mode or "seated"
         capture_id = self.calibration_id
@@ -924,6 +1004,7 @@ class PostureWorker:
                 previous = metrics.untilt_features(previous, -dy)
         warnings = metrics.assess_baseline(baseline, previous)
         if not warnings:
+            self._remember_tilt(target_mode)
             if capture_tilt is not None:
                 self.baseline_tilt[target_mode] = capture_tilt
             else:
@@ -1301,6 +1382,9 @@ class PostureWorker:
                         level, active_base, sensitivity=self.sensitivity, distance_cm=dist
                     )
                     payload["setupShifted"] = metrics.setup_shifted(level, active_base)
+                    match = self._saved_setup_match(active_base, level)
+                    if match is not None:
+                        payload["setupMatch"] = match
                 else:
                     payload["calibrated"] = False
             else:

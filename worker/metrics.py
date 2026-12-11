@@ -680,6 +680,74 @@ def setup_shifted(features: Optional[Dict[str, Any]], baseline: Optional[Dict[st
     )
 
 
+# Recognising a saved setup (an earlier calibration's desk/screen position):
+# much tighter than SETUP_DRIFT, so only a clearly matching position counts.
+SETUP_MATCH = {
+    "maxCenterShiftX": 0.06,   # shoulder midpoint, fraction of frame width
+    "maxCenterShiftY": 0.05,   # fraction of frame height
+    "maxWidthDev": 0.12,       # |log(width ratio)| up to about +-12%
+}
+MAX_SAVED_SETUPS = 20          # entries accepted from the service
+
+
+def setup_distance(features: Optional[Dict[str, Any]], baseline: Optional[Dict[str, Any]]) -> Optional[float]:
+    """How far the user's position in frame is from a baseline's, scaled so
+    1.0 is the edge of SETUP_MATCH (None when it can't be measured)."""
+    if not features or not baseline:
+        return None
+    try:
+        bw = float(baseline["shoulderWidth"])
+        w = float(features["shoulderWidth"])
+        dx = abs(float(features["shoulderMidX"]) - float(baseline["shoulderMidX"]))
+        dy = abs(float(features["shoulderMidY"]) - float(baseline["shoulderMidY"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (bw, w, dx, dy)) or bw <= 0 or w <= 0:
+        return None
+    lim = SETUP_MATCH
+    return max(
+        dx / lim["maxCenterShiftX"],
+        dy / lim["maxCenterShiftY"],
+        abs(math.log(w / bw)) / math.log1p(lim["maxWidthDev"]),
+    )
+
+
+def match_saved_setup(features: Optional[Dict[str, Any]],
+                      setups: Sequence[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The saved setup ({"mode", "id"}) the user is clearly at, or None.
+    Ambiguous when saved setups of both modes match (sitting and standing
+    can't be told apart by position alone)."""
+    hits = []
+    for s in setups or []:
+        d = setup_distance(features, s.get("baseline"))
+        if d is not None and d <= 1.0:
+            hits.append((d, s))
+    if not hits:
+        return None
+    if len({s["mode"] for _d, s in hits}) > 1:
+        return None
+    hits.sort(key=lambda t: t[0])
+    best = hits[0][1]
+    return {"mode": best["mode"], "id": best["id"]}
+
+
+def valid_saved_setups(raw: Any) -> list:
+    """Saved setups from the service: [{"mode", "id", "baseline"}], checked."""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for s in raw[:MAX_SAVED_SETUPS]:
+        if not isinstance(s, dict) or s.get("mode") not in ("seated", "standing"):
+            continue
+        sid = s.get("id")
+        if isinstance(sid, bool) or not isinstance(sid, (int, float)) or not math.isfinite(sid):
+            continue
+        if not valid_baseline(s.get("baseline")):
+            continue
+        out.append({"mode": s["mode"], "id": sid, "baseline": s["baseline"]})
+    return out
+
+
 # "Working elsewhere": the user is at the desk but not facing this camera
 # (e.g. working on a second screen, so only half the face is in view). Posture
 # can't be judged from that view, and it must not count as being away (which

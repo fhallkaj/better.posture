@@ -554,6 +554,7 @@ var DRIFT_COOLDOWN_MS = 30 * 60000
 var DRIFT_MAX_STEP_MS = 3000      // credit at most this per observed frame
 
 function resetSetupDrift(state) {
+  resetSetupMatch(state)
   state.driftShiftedMs = 0
   state.driftPrevShifted = false
   state.driftInPlaceSinceMs = 0
@@ -611,6 +612,174 @@ function trackSetupDrift(state, frame, nowMs) {
   if ((state.driftCooldownUntilMs || 0) > nowMs) return false
   resetSetupDrift(state)
   return true
+}
+
+// Saved setups: earlier calibrations, kept when a new one replaces them, so
+// moving back to a known desk or screen position picks its baseline again
+// without a prompt. The worker reports frame.setupMatch ({mode, id}) when the
+// user is clearly at a saved setup's position (and away from the active one).
+var SETUP_MATCH_SUSTAIN_MS = 15000 // observed at the same saved setup this long
+var SETUP_HISTORY_MAX = 5          // per mode, besides the active baseline
+// Mirrors worker/metrics.py SETUP_MATCH: positions this close are one setup.
+var SETUP_SAME = { maxCenterShiftX: 0.06, maxCenterShiftY: 0.05, maxWidthDev: 0.12 }
+
+function resetSetupMatch(state) {
+  state.matchKey = ""
+  state.matchMs = 0
+  state.matchPrev = false
+  state.matchMissSinceMs = 0
+  state.matchLastFrameMs = 0
+}
+
+// Returns {mode, id} once the same saved setup has been matched for
+// SETUP_MATCH_SUSTAIN_MS of observed time; null otherwise.
+function trackSetupMatch(state, frame, nowMs) {
+  var last = Number(state.matchLastFrameMs) || 0
+  if (last && nowMs - last >= DRIFT_ABSENT_RESET_MS) resetSetupMatch(state)
+  var observed = !!(frame && frame.present && frame.calibrated && !frame.lookingAway && !frame.outOfFrame &&
+                    frame.setupShifted !== undefined)
+  if (!observed) {
+    // Nothing credited across a glance or a gap.
+    state.matchPrev = false
+    return null
+  }
+  var stepMs = state.matchLastFrameMs ? Math.min(DRIFT_MAX_STEP_MS, Math.max(0, nowMs - state.matchLastFrameMs)) : 0
+  state.matchLastFrameMs = nowMs
+  var m = frame.setupMatch
+  var id = m ? Number(m.id) : NaN
+  var key = m && (m.mode === "seated" || m.mode === "standing") && isFinite(id) ? m.mode + ":" + id : ""
+  if (!key) {
+    state.matchPrev = false
+    if (!state.matchMissSinceMs) state.matchMissSinceMs = nowMs
+    if (nowMs - state.matchMissSinceMs >= DRIFT_CLEAR_MS) {
+      state.matchKey = ""
+      state.matchMs = 0
+    }
+    return null
+  }
+  state.matchMissSinceMs = 0
+  if (key !== state.matchKey) {
+    state.matchKey = key
+    state.matchMs = 0
+    state.matchPrev = true
+    return null
+  }
+  if (state.matchPrev) state.matchMs = (Number(state.matchMs) || 0) + stepMs
+  state.matchPrev = true
+  if (state.matchMs < SETUP_MATCH_SUSTAIN_MS) return null
+  resetSetupMatch(state)
+  return { mode: m.mode, id: id }
+}
+
+function sameSetup(a, b) {
+  if (!a || !b) return false
+  var bw = Number(a.shoulderWidth), w = Number(b.shoulderWidth)
+  var dx = Math.abs(Number(a.shoulderMidX) - Number(b.shoulderMidX))
+  var dy = Math.abs(Number(a.shoulderMidY) - Number(b.shoulderMidY))
+  if (!(bw > 0) || !(w > 0) || !isFinite(dx) || !isFinite(dy)) return false
+  return dx <= SETUP_SAME.maxCenterShiftX && dy <= SETUP_SAME.maxCenterShiftY &&
+    Math.abs(Math.log(w / bw)) <= Math.log(1 + SETUP_SAME.maxWidthDev)
+}
+
+// Saved setups are recognised by position: older calibrations without it
+// can't be, so they aren't kept.
+function measurableSetup(b) {
+  if (!validBaseline(b)) return false
+  var keys = ["shoulderMidX", "shoulderMidY", "shoulderWidth"]
+  for (var i = 0; i < keys.length; i++) {
+    if (typeof b[keys[i]] !== "number" || !isFinite(b[keys[i]])) return false
+  }
+  return b.shoulderWidth > 0
+}
+
+function emptySetupHistory() {
+  return { seated: [], standing: [] }
+}
+
+function validSetupHistory(raw) {
+  var out = emptySetupHistory()
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out
+  var modes = ["seated", "standing"]
+  for (var i = 0; i < modes.length; i++) {
+    var list = raw[modes[i]]
+    if (!Array.isArray(list)) continue
+    var seen = {}
+    for (var j = 0; j < list.length && out[modes[i]].length < SETUP_HISTORY_MAX; j++) {
+      var e = list[j]
+      if (!e || typeof e !== "object" || typeof e.id !== "number" || !isFinite(e.id) || seen[e.id]) continue
+      if (!measurableSetup(e.baseline)) continue
+      seen[e.id] = true
+      out[modes[i]].push({ id: e.id, baseline: e.baseline })
+    }
+  }
+  return out
+}
+
+function _copyHistory(history) {
+  var h = validSetupHistory(history)
+  return { seated: h.seated.slice(), standing: h.standing.slice() }
+}
+
+function _nextSetupId(h, nowMs) {
+  var id = Math.floor(Number(nowMs) || 0)
+  var all = h.seated.concat(h.standing)
+  for (var i = 0; i < all.length; i++) if (all[i].id >= id) id = all[i].id + 1
+  return id
+}
+
+// A new baseline for mode replaces oldBaseline: keep the old one as a saved
+// setup (unless it's the same position), newest first. Saved setups at the new
+// baseline's position are dropped: the new capture supersedes them.
+function pushSetupHistory(history, mode, oldBaseline, newBaseline, nowMs) {
+  var h = _copyHistory(history)
+  if (mode !== "seated" && mode !== "standing") return h
+  var list = []
+  for (var i = 0; i < h[mode].length; i++) {
+    var e = h[mode][i]
+    if (sameSetup(e.baseline, newBaseline)) continue
+    if (oldBaseline && sameSetup(e.baseline, oldBaseline)) continue
+    list.push(e)
+  }
+  if (measurableSetup(oldBaseline) && !sameSetup(oldBaseline, newBaseline)) {
+    list.unshift({ id: _nextSetupId(h, nowMs), baseline: oldBaseline })
+  }
+  h[mode] = list.slice(0, SETUP_HISTORY_MAX)
+  return h
+}
+
+// Makes saved setup id of mode the active baseline; the current one becomes
+// a saved setup. Returns {history, baseline} or null when it's gone.
+function takeSetup(history, baselines, mode, id, nowMs) {
+  var h = _copyHistory(history)
+  if (mode !== "seated" && mode !== "standing") return null
+  var entry = null
+  var rest = []
+  for (var i = 0; i < h[mode].length; i++) {
+    if (!entry && h[mode][i].id === id) entry = h[mode][i]
+    else rest.push(h[mode][i])
+  }
+  if (!entry) return null
+  h[mode] = rest
+  var current = baselines ? baselines[mode] : null
+  return { history: pushSetupHistory(h, mode, current, entry.baseline, nowMs), baseline: entry.baseline }
+}
+
+// The worker's view: [{mode, id, baseline}].
+function setupsForWorker(history) {
+  var h = validSetupHistory(history)
+  var out = []
+  var modes = ["seated", "standing"]
+  for (var i = 0; i < modes.length; i++) {
+    for (var j = 0; j < h[modes[i]].length; j++) {
+      out.push({ mode: modes[i], id: h[modes[i]][j].id, baseline: h[modes[i]][j].baseline })
+    }
+  }
+  return out
+}
+
+function setupHistoryCount(history) {
+  var h = validSetupHistory(history)
+  return h.seated.length + h.standing.length
 }
 
 // Laptop lid tilted beyond what the worker corrects (frame.cameraTilted):
@@ -682,24 +851,26 @@ function markCameraBlocked(state) {
   state.motionEnergy = 0
 }
 
+function validBaseline(b) {
+  if (!b || typeof b !== "object" || Array.isArray(b)) return false
+  for (var j = 0; j < BASELINE_REQUIRED_KEYS.length; j++) {
+    var v = b[BASELINE_REQUIRED_KEYS[j]]
+    if (typeof v !== "number" || !isFinite(v)) return false
+  }
+  for (var k = 0; k < BASELINE_OPTIONAL_KEYS.length; k++) {
+    if (!(BASELINE_OPTIONAL_KEYS[k] in b)) continue
+    var o = b[BASELINE_OPTIONAL_KEYS[k]]
+    if (typeof o !== "number" || !isFinite(o)) return false
+  }
+  return true
+}
+
 function validBaselines(raw) {
   var out = {}
   if (!raw || typeof raw !== "object") return out
   var modes = ["seated", "standing"]
   for (var i = 0; i < modes.length; i++) {
-    var b = raw[modes[i]]
-    if (!b || typeof b !== "object" || Array.isArray(b)) continue
-    var ok = true
-    for (var j = 0; j < BASELINE_REQUIRED_KEYS.length && ok; j++) {
-      var v = b[BASELINE_REQUIRED_KEYS[j]]
-      ok = typeof v === "number" && isFinite(v)
-    }
-    for (var k = 0; k < BASELINE_OPTIONAL_KEYS.length && ok; k++) {
-      if (!(BASELINE_OPTIONAL_KEYS[k] in b)) continue
-      var o = b[BASELINE_OPTIONAL_KEYS[k]]
-      ok = typeof o === "number" && isFinite(o)
-    }
-    if (ok) out[modes[i]] = b
+    if (validBaseline(raw[modes[i]])) out[modes[i]] = raw[modes[i]]
   }
   return out
 }
@@ -733,6 +904,15 @@ if (typeof module !== "undefined" && module.exports) {
     markDriftPromptShown: markDriftPromptShown,
     resetSetupDrift: resetSetupDrift,
     markCameraBlocked: markCameraBlocked,
-    trackCameraTilt: trackCameraTilt
+    trackCameraTilt: trackCameraTilt,
+    trackSetupMatch: trackSetupMatch,
+    resetSetupMatch: resetSetupMatch,
+    sameSetup: sameSetup,
+    emptySetupHistory: emptySetupHistory,
+    validSetupHistory: validSetupHistory,
+    pushSetupHistory: pushSetupHistory,
+    takeSetup: takeSetup,
+    setupsForWorker: setupsForWorker,
+    setupHistoryCount: setupHistoryCount
   }
 }

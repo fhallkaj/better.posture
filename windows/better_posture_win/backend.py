@@ -299,6 +299,10 @@ def valid_baselines(baselines: Dict) -> Dict:
             and all(_finite_number(b[k]) for k in _OPTIONAL_BASELINE_KEYS if k in b)
         ):
             out[mode] = b
+    # Earlier calibrations (saved setups): checked entry by entry in the QML
+    # model (PostureModel.validSetupHistory); only the container is checked here.
+    if isinstance(baselines.get("setupHistory"), dict):
+        out["setupHistory"] = baselines["setupHistory"]
     return out
 
 
